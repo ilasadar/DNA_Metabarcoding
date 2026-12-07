@@ -1,0 +1,2214 @@
+---
+title: "Soil sample analysis across metabarcoding and morphology"
+author: "Ozge SheRA Kuddar"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE)
+knitr::opts_knit$set(rstudio.notebook.execute = FALSE)
+
+```
+
+# Sample processing success and soil properties
+
+This notebook compares trnL, ITS2, combined trnL + ITS2, and pollen morphology
+at the family level. It covers sample processing, method agreement, and
+geographic distance decay.
+
+The inputs are the three family-level Feather tables at the `4e-04` threshold,
+`Chris_Count_Data_Family_RA.csv` for morphology, and the soil metadata CSV.
+The pollination summary also reads `chris_family_pollination_method_true.csv`.
+
+The read and export calls use the original machine-specific paths. If the files
+move, update those paths to point to the same inputs and intended output folder.
+
+The processing-success analysis uses the soil metadata sample set. The
+method-agreement and distance-decay sections each select and align their
+comparison samples using the rules in their respective code.
+
+```{R}
+
+library(arrow)
+library(dplyr)
+library(tidyr)
+library(tibble)
+library(ggplot2)
+library(onewaytests)
+library(patchwork)
+library(coin)
+
+
+set.seed(1881)
+low_count_value <- 1e-6
+
+# --- Load and clean data
+its2_RA <- read_feather("/Users/PhD_Process/The_Last_Process/The_Last_Writing/GitHub/Process_Raw_Reads/Sample_Reads/Samples_its2_family_4e-04.feather")
+trnl_RA <- read_feather("/Users/PhD_Process/The_Last_Process/The_Last_Writing/GitHub/Process_Raw_Reads/Sample_Reads/Samples_trnl_family_4e-04.feather")
+morph_RA <- read.csv("/Users/PhD_Process/The_Last_Process/Chris_Data/Chris_Count_Data_Family_RA.csv", check.names = FALSE)
+trnl_its2_RA <- read_feather ("/Users/PhD_Process/The_Last_Process/The_Last_Writing/GitHub/Process_Raw_Reads/Sample_Reads/Samples_trnl_its2_family_4e-04.feather")
+
+its2_RA <- its2_RA %>% column_to_rownames("Sample")
+trnl_RA <- trnl_RA %>% column_to_rownames("Sample")
+trnl_its2_RA <- trnl_its2_RA %>% column_to_rownames("Sample")
+
+colnames(morph_RA)[1] <- "Sample"
+morph_RA <- morph_RA %>% column_to_rownames("Sample")
+
+
+its2_RA[is.na(its2_RA)] <- 0
+trnl_RA[is.na(trnl_RA)] <- 0
+
+rownames(its2_RA) <- gsub("DNAPool[1-6]_", "", rownames(its2_RA))
+rownames(trnl_RA) <- gsub("DNAPool[1-6]_", "", rownames(trnl_RA))
+
+rownames(its2_RA) <- gsub("-", "", rownames(its2_RA))
+rownames(trnl_RA) <- gsub("-", "", rownames(trnl_RA))
+
+rownames(its2_RA) <- gsub("_", "", rownames(its2_RA))
+rownames(trnl_RA) <- gsub("_", "", rownames(trnl_RA))
+
+
+# remove samples in trnl_RA
+trnl_cross_contam <- c("Sample8", "Sample13")
+low_rc <- c("Sample3", "Sample30", "Sample56", "Sample58", 
+            "Sample160", "Sample175", "Sample186", "Sample193")
+
+trnl_RA <- trnl_RA[!rownames(trnl_RA) %in% c(trnl_cross_contam, low_rc), ]
+its2_RA <- its2_RA[!rownames(its2_RA) %in% c(low_rc), ]
+
+# Remove Lyco and Unclassified
+its2_RA <- its2_RA[, !colnames(its2_RA) %in% c("Lycopodiaceae", "Unclassified")] # No Unclassified
+trnl_RA <- trnl_RA[, !colnames(trnl_RA) %in% c("Lycopodiaceae", "Unclassified")] # No Unclassified
+trnl_its2_RA <- trnl_its2_RA[, !colnames(trnl_its2_RA) %in% c("Lycopodiaceae", "Unclassified")] # No Unclassified
+morph_RA <- morph_RA[, !colnames(morph_RA) %in% c("Lycopodiaceae", "Unclassified")] # No Unclassified
+
+tax_patterns <- c("_k$", "_p$", "_c$", "_o$", "_f$", "_g$")
+remove_taxonomic_suffix_columns <- function(input_dataframe) {
+  taxonomic_suffix_patterns <- c("_k$", "_p$", "_c$", "_o$", "_f$", "_g$")
+  input_dataframe[, !grepl(paste(taxonomic_suffix_patterns, collapse = "|"), colnames(input_dataframe))]
+}
+
+trnl_RA <- remove_taxonomic_suffix_columns (trnl_RA)
+its2_RA <- remove_taxonomic_suffix_columns (its2_RA)
+morph_RA <- remove_taxonomic_suffix_columns (morph_RA)
+trnl_its2_RA <- remove_taxonomic_suffix_columns (trnl_its2_RA)
+
+# Sequentially remove cols if colsum=0, remove rows if rowsum=0
+filter_zero_rows_cols <- function(df_input) {
+  df_step1 <- df_input[, colSums(df_input) > 0, drop = FALSE]
+  df_step2 <- df_step1[rowSums(df_step1) > 0, , drop = FALSE]
+  df_step2
+}
+
+its2_RA  <- filter_zero_rows_cols(its2_RA)
+trnl_RA  <- filter_zero_rows_cols(trnl_RA)
+morph_RA <- filter_zero_rows_cols(morph_RA)
+trnl_its2_RA <- filter_zero_rows_cols(trnl_its2_RA)
+
+cat("original ITS2 - Samples:", sum(rowSums(its2_RA) > low_count_value), "Families:", sum(colSums(its2_RA) > low_count_value), "\n")
+cat("original trnL - Samples:", sum(rowSums(trnl_RA) > low_count_value), "Families:", sum(colSums(trnl_RA) > low_count_value), "\n")
+cat("original Morphology - Samples:", sum(rowSums(morph_RA) > low_count_value), "Families:", sum(colSums(morph_RA) > low_count_value), "\n")
+
+common_samples <- Reduce(intersect,
+                         list(rownames(trnl_RA),
+                              rownames(its2_RA),
+                              rownames(morph_RA), rownames(trnl_its2_RA)))
+length(common_samples)
+
+# Soil metadata
+soil_info <- read.csv("/Users/PhD_Process/The_Last_Process/The_Last_Writing/ALL_Sample_Soil_Features_cleaned_distance_prec_temp_KG_raw_rc_and_nonchim_Aug26.csv")
+rownames(soil_info) <- soil_info$Sample_Name
+soil_info$Sample_Name <- NULL
+
+###########################################################################
+# Question: Why Morph failed to process these samples? Any metadata could explain this?
+# Consider Sand,Silt,Clay also qPCR and qubit columns in soil_info
+morph_soil <- soil_info %>% dplyr::select(pH, Sand, Silt, Clay)
+morph_soil$Success <- ifelse(rownames(morph_soil) %in% rownames(morph_RA),
+                             "success",
+                             "failed")
+
+# Brown-Forsythe Test
+# H0=the variances of all groups are equal
+morph_soil$Success_bin <- ifelse(rownames(morph_soil) %in% rownames(morph_RA), 1, 0)
+
+morph_soil$Success_fac <- factor(morph_soil$Success_bin,
+                                 levels = c(0,1),
+                                 labels = c("failed","success"))
+
+vars <- c("pH",
+          "Sand",
+          "Silt",
+          "Clay")
+
+bf_pvals <- sapply(vars, function(v) {
+  
+  df_sub <- morph_soil[, c("Success_fac", v)]
+  df_sub <- df_sub[!is.na(df_sub[[v]]), ]
+  
+  out <- bf.test(as.formula(paste(v, "~ Success_fac")),
+                 data = df_sub,
+                 alpha = 0.05,
+                 na.rm = TRUE,
+                 verbose = FALSE)
+  
+  out$p.value
+})
+
+
+
+
+make_box <- function(v, ylab) {
+  ggplot(morph_soil, aes(x = factor(Success_bin), y = .data[[v]], fill = factor(Success_bin))) +
+    geom_boxplot(outlier.shape = NA, alpha = 0.7) +
+    labs(x = NULL, y = ylab) +
+    theme_minimal(base_size = 14) +
+    theme(axis.text.x = element_blank(), legend.position = "none")
+}
+
+final_plot <-
+  (
+    make_box("pH","pH") |
+      make_box("Sand","Sand")
+  ) /
+  (
+    make_box("Silt","Silt") |
+      make_box("Clay","Clay")
+  ) +
+  plot_layout(guides = "collect") &
+  scale_fill_manual(values = c("steelblue","tomato"),
+                    labels = c("Failed","Success"),
+                    name = "") &
+  theme(legend.position = "bottom")
+
+final_plot <- final_plot +
+  plot_annotation(
+    title = "Sample Features vs Morphology Success",
+    theme = theme(plot.title = element_text(hjust = 0.5, size = 18, face = "bold"))
+  )
+
+final_plot
+
+
+
+
+ggsave("/Users/PhD_Process/The_Last_Process/The_Last_Writing/GitHub/Soil_Sample_Analysis/Morphology_Sample_Process_4e-04.pdf",
+       plot = final_plot,
+       width = 8, height = 10, units = "in")
+
+morph_soil$Success_fac <- factor(morph_soil$Success_bin,
+                                 levels = c(0,1),
+                                 labels = c("failed","success"))
+
+vars <- c("pH",
+          "Sand",
+          "Silt",
+          "Clay")
+
+perm_pvals <- {
+  
+  raw_pvals <- sapply(vars, function(v) {
+    
+    df_sub <- morph_soil[, c("Success_fac", v)]
+    df_sub <- df_sub[!is.na(df_sub[[v]]), ]
+    
+    out <- oneway_test(
+      as.formula(paste(v, "~ Success_fac")),
+      data = df_sub,
+      distribution = approximate(nresample = 9999)
+    )
+    
+    pvalue(out)
+  })
+  
+  p.adjust(raw_pvals, method = "holm")
+}
+
+perm_pvals
+
+
+################## trnL and ITS2 ########################
+# trnL
+# Question: Why Morph failed to process these samples? Any metadata could explain this?
+# Consider Sand,Silt,Clay also qPCR and qubit columns in soil_info
+trnl_soil <- soil_info %>% dplyr::select(pH, Sand, Silt, Clay)
+trnl_soil$Success <- ifelse(rownames(trnl_soil) %in% rownames(trnl_RA),
+                            "success",
+                            "failed")
+remove_samples <- c("Sample8", "Sample13")
+trnl_soil <- trnl_soil[!rownames(trnl_soil) %in% remove_samples, ]
+
+# Brown-Forsythe Test
+# H0=the variances of all groups are equal
+trnl_soil$Success_bin <- ifelse(rownames(trnl_soil) %in% rownames(trnl_RA), 1, 0)
+
+trnl_soil$Success_fac <- factor(trnl_soil$Success_bin,
+                                levels = c(0,1),
+                                labels = c("failed","success"))
+
+vars <- c("pH",
+          "Sand",
+          "Silt",
+          "Clay")
+
+bf_pvals <- sapply(vars, function(v) {
+  
+  df_sub <- trnl_soil[, c("Success_fac", v)]
+  df_sub <- df_sub[!is.na(df_sub[[v]]), ]
+  
+  out <- bf.test(as.formula(paste(v, "~ Success_fac")),
+                 data = df_sub,
+                 alpha = 0.05,
+                 na.rm = TRUE,
+                 verbose = FALSE)
+  
+  out$p.value
+})
+
+
+
+make_box <- function(v, ylab) {
+  ggplot(trnl_soil, aes(x = factor(Success_bin), y = .data[[v]], fill = factor(Success_bin))) +
+    geom_boxplot(outlier.shape = NA, alpha = 0.7) +
+    labs(x = NULL, y = ylab) +
+    theme_minimal(base_size = 14) +
+    theme(axis.text.x = element_blank(), legend.position = "none")
+}
+
+final_plot <-
+  (
+    make_box("pH","pH") |
+      make_box("Sand","Sand")
+  ) /
+  (
+    make_box("Silt","Silt") |
+      make_box("Clay","Clay")
+  ) +
+  plot_layout(guides = "collect") &
+  scale_fill_manual(values = c("steelblue","tomato"),
+                    labels = c("Failed","Success"),
+                    name = "") &
+  theme(legend.position = "bottom")
+
+final_plot <- final_plot +
+  plot_annotation(
+    title = "Sample Features vs trnL Success",
+    theme = theme(plot.title = element_text(hjust = 0.5, size = 18, face = "bold"))
+  )
+
+final_plot
+
+ggsave("/Users/PhD_Process/The_Last_Process/The_Last_Writing/GitHub/Soil_Sample_Analysis/trnL_Sample_Process_4e-04.pdf",
+       plot = final_plot,
+       width = 8, height = 10, units = "in")
+
+
+
+
+trnl_soil$Success_fac <- factor(trnl_soil$Success_bin,
+                                levels = c(0,1),
+                                labels = c("failed","success"))
+
+vars <- c("pH",
+          "Sand",
+          "Silt",
+          "Clay")
+
+perm_pvals <- {
+  
+  raw_pvals <- sapply(vars, function(v) {
+    
+    df_sub <- trnl_soil[, c("Success_fac", v)]
+    df_sub <- df_sub[!is.na(df_sub[[v]]), ]
+    
+    out <- oneway_test(
+      as.formula(paste(v, "~ Success_fac")),
+      data = df_sub,
+      distribution = approximate(nresample = 9999)
+    )
+    
+    pvalue(out)
+  })
+  
+  p.adjust(raw_pvals, method = "holm")
+}
+
+perm_pvals
+
+#------------------------------------------------------------------------
+# ITS2
+
+# Question: Why Morph failed to process these samples? Any metadata could explain this?
+# Consider Sand,Silt,Clay also qPCR and qubit columns in soil_info
+its2_soil <- soil_info %>% dplyr::select(pH, Sand, Silt, Clay)
+its2_soil$Success <- ifelse(rownames(its2_soil) %in% rownames(its2_RA),
+                            "success",
+                            "failed")
+its2_soil <- its2_soil[!rownames(its2_soil) %in% remove_samples, ]
+
+# Brown-Forsythe Test
+# H0=the variances of all groups are equal
+its2_soil$Success_bin <- ifelse(rownames(its2_soil) %in% rownames(its2_RA), 1, 0)
+
+its2_soil$Success_fac <- factor(its2_soil$Success_bin,
+                                levels = c(0,1),
+                                labels = c("failed","success"))
+
+vars <- c("pH",
+          "Sand",
+          "Silt",
+          "Clay")
+
+bf_pvals <- sapply(vars, function(v) {
+  
+  df_sub <- its2_soil[, c("Success_fac", v)]
+  df_sub <- df_sub[!is.na(df_sub[[v]]), ]
+  
+  out <- bf.test(as.formula(paste(v, "~ Success_fac")),
+                 data = df_sub,
+                 alpha = 0.05,
+                 na.rm = TRUE,
+                 verbose = FALSE)
+  
+  out$p.value
+})
+
+
+
+
+make_box <- function(v, ylab) {
+  ggplot(its2_soil, aes(x = factor(Success_bin), y = .data[[v]], fill = factor(Success_bin))) +
+    geom_boxplot(outlier.shape = NA, alpha = 0.7) +
+    labs(x = NULL, y = ylab) +
+    theme_minimal(base_size = 14) +
+    theme(axis.text.x = element_blank(), legend.position = "none")
+}
+
+final_plot <-
+  (
+    make_box("pH","pH") |
+      make_box("Sand","Sand") 
+  ) /
+  (
+    make_box("Silt","Silt") |
+      make_box("Clay","Clay") 
+  ) +
+  plot_layout(guides = "collect") &
+  scale_fill_manual(values = c("steelblue","tomato"),
+                    labels = c("Failed","Success"),
+                    name = "") &
+  theme(legend.position = "bottom")
+
+final_plot <- final_plot +
+  plot_annotation(
+    title = "Sample Features vs ITS2 Success",
+    theme = theme(plot.title = element_text(hjust = 0.5, size = 18, face = "bold"))
+  )
+
+final_plot
+
+
+ggsave("/Users/PhD_Process/The_Last_Process/The_Last_Writing/GitHub/Soil_Sample_Analysis/its2_Sample_Process_4e-04.pdf",
+       plot = final_plot,
+       width = 8, height = 10, units = "in")
+
+its2_soil$Success_fac <- factor(its2_soil$Success_bin,
+                                levels = c(0,1),
+                                labels = c("failed","success"))
+
+vars <- c("pH",
+          "Sand",
+          "Silt",
+          "Clay")
+
+perm_pvals <- {
+  
+  raw_pvals <- sapply(vars, function(v) {
+    
+    df_sub <- its2_soil[, c("Success_fac", v)]
+    df_sub <- df_sub[!is.na(df_sub[[v]]), ]
+    
+    out <- oneway_test(
+      as.formula(paste(v, "~ Success_fac")),
+      data = df_sub,
+      distribution = approximate(nresample = 9999)
+    )
+    
+    pvalue(out)
+  })
+  
+  p.adjust(raw_pvals, method = "holm")
+}
+
+perm_pvals
+
+
+###########################################################################
+# Sample process success heatmap
+# Consider the samples are not processed by all
+
+
+make_success_heatplot <- function(trnl_df, its2_df, morph_df, soil_info) {
+  
+  all_samples <- rownames(soil_info)
+  
+  df_presence <- data.frame(
+    Sample = all_samples,
+    Morph  = ifelse(all_samples %in% rownames(morph_df), 1, 0),
+    trnL   = ifelse(all_samples %in% rownames(trnl_df),  1, 0),
+    ITS2   = ifelse(all_samples %in% rownames(its2_df),  1, 0),
+    check.names = FALSE
+  )
+  
+  df_presence$sum_present <- df_presence$Morph +
+    df_presence$trnL +
+    df_presence$ITS2
+  
+  df_presence_filtered <- df_presence[df_presence$sum_present != 3, ]
+  
+  df_long <- df_presence_filtered %>%
+    pivot_longer(cols = c(Morph, trnL, ITS2),
+                 names_to = "Method",
+                 values_to = "PA")
+  
+  df_long$Method <- factor(df_long$Method,
+                           levels = c("Morph","trnL","ITS2"))
+  
+  ggplot(df_long, aes(x = Sample, y = Method, fill = PA)) +
+    geom_tile(color = "gray80") +
+    scale_fill_gradient(low = "white", high = "steelblue") +
+    scale_y_discrete(labels = c("Morph",
+                                expression(italic("trnL")),
+                                "ITS2")) +
+    theme_minimal(base_size = 14) +
+    theme(
+      axis.text.x  = element_text(size = 8, angle = 90, vjust = 0.5),
+      axis.title.x = element_blank(),
+      axis.title.y = element_blank(),
+      axis.text.y  = element_text(size = 14, face = "bold"),
+      legend.position = "none"
+    )
+}
+
+heatplot_success <- make_success_heatplot(trnl_RA, its2_RA, morph_RA, soil_info)
+heatplot_success
+
+ggsave("/Users/PhD_Process/The_Last_Process/The_Last_Writing/GitHub/Soil_Sample_Analysis/Sample_Process_Success_Heatmap_4e-04.pdf",
+       plot = heatplot_success,
+       width = 16, height = 2, units = "in")
+
+###########################################################################
+
+
+# Remove rows if rowsum=0, columns if colsum=0
+its2_RA <- its2_RA[rowSums(its2_RA) > low_count_value, colSums(its2_RA) > low_count_value]
+trnl_RA <- trnl_RA[rowSums(trnl_RA) > low_count_value, colSums(trnl_RA) > low_count_value]
+trnl_its2_RA <- trnl_its2_RA[rowSums(trnl_its2_RA) > low_count_value, colSums(trnl_its2_RA) > low_count_value]
+morph_RA <- morph_RA[rowSums(morph_RA) > low_count_value, colSums(morph_RA) > low_count_value]
+
+common_samples <- Reduce(intersect,
+                         list(rownames(trnl_RA),
+                              rownames(its2_RA),
+                              rownames(morph_RA)))
+length(common_samples)
+
+min(trnl_RA[trnl_RA > 0])
+min(its2_RA[its2_RA > 0])
+min(morph_RA[morph_RA > 0])
+
+cat("after removal, trnL - Samples:", sum(rowSums(trnl_RA) > low_count_value), "Families:", sum(colSums(trnl_RA) > low_count_value), "\n")
+cat("after removal, ITS2 - Samples:", sum(rowSums(its2_RA) > low_count_value), "Families:", sum(colSums(its2_RA) > low_count_value), "\n")
+cat("after removal, Morphology - Samples:", sum(rowSums(morph_RA) > low_count_value), "Families:", sum(colSums(morph_RA) > low_count_value), "\n")
+
+###########################################################################
+
+count_tax_levels <- function(df_input) {
+  tax_patterns <- c("_k", "_p", "_c", "_o", "_f", "_g")
+  tax_cols     <- setdiff(colnames(df_input), "Sample")
+  
+  counts <- sapply(tax_patterns, function(p) sum(grepl(p, tax_cols)))
+  total  <- sum(counts)
+  ratio  <- (total *100) / length(tax_cols) 
+  
+  list(counts = counts, total = total, ratio = ratio)
+}
+
+count_tax_levels(trnl_RA)$total #or ratio
+count_tax_levels(its2_RA)$total #or ratio
+
+```
+
+
+# Family detections on matched samples
+
+Summarize family counts, prevalence, overlap, and pollination mode using the presence/absence tables and the pollination input.
+
+```{R}
+
+
+############################################################
+# Binarize
+its2_binary <- as.data.frame((its2_RA > low_count_value) * 1)
+trnl_binary <- as.data.frame((trnl_RA > low_count_value) * 1)
+morph_binary <- as.data.frame((morph_RA > low_count_value) * 1)
+trnl_its2_binary <- as.data.frame((trnl_its2_RA > low_count_value) * 1)
+
+common_samples <- Reduce(intersect,
+                         list(rownames(its2_binary),
+                              rownames(trnl_binary),
+                              rownames(morph_binary)))
+length(common_samples)
+
+all_samples  <- Reduce(union, lapply(list(trnl_binary, its2_binary, morph_binary, trnl_its2_binary), rownames))
+all_families <- Reduce(union, lapply(list(trnl_binary, its2_binary, morph_binary, trnl_its2_binary), colnames))
+pad_df <- function(x){x[is.na(x)]<-0; y<-as.data.frame(matrix(0, length(all_samples), length(all_families), dimnames=list(all_samples, all_families))); y[rownames(x), colnames(x)]<-as.matrix(x); y}
+binary_list <- lapply(list(trnl_binary=trnl_binary, its2_binary=its2_binary, morph_binary=morph_binary, trnl_its2_binary=trnl_its2_binary), pad_df)
+list2env(binary_list, envir=.GlobalEnv)
+
+
+# Final version: filters by content not just names
+get_common_samples_all <- function(df1, df2, df3) {
+  sample_names <- Reduce(intersect, list(rownames(df1), rownames(df2), rownames(df3)))
+  df1 <- df1[sample_names, , drop = FALSE]
+  df2 <- df2[sample_names, , drop = FALSE]
+  df3 <- df3[sample_names, , drop = FALSE]
+
+  valid_samples <- sample_names[
+    rowSums(df1) > 0 &
+    rowSums(df2) > 0 &
+    rowSums(df3) > 0
+  ]
+
+  df1 <- df1[valid_samples, , drop = FALSE]
+  df2 <- df2[valid_samples, , drop = FALSE]
+  df3 <- df3[valid_samples, , drop = FALSE]
+
+  df1 <- df1[order(rownames(df1)), , drop = FALSE]
+  df2 <- df2[order(rownames(df2)), , drop = FALSE]
+  df3 <- df3[order(rownames(df3)), , drop = FALSE]
+
+  list(
+    trnl_common = as.data.frame(df1),
+    its2_common = as.data.frame(df2),
+    morph_common = as.data.frame(df3),
+    common_families = colnames(df1)
+  )
+}
+
+# Run it
+common_data_all <- get_common_samples_all(trnl_binary, its2_binary, morph_binary)
+trnl_common      <- common_data_all$trnl_common
+its2_common      <- common_data_all$its2_common
+morph_common     <- common_data_all$morph_common
+
+trnl_its2_common <- trnl_its2_binary[
+  intersect(rownames(trnl_its2_binary)[rowSums(trnl_its2_binary > 0) > 0], rownames(trnl_common)),
+  intersect(colnames(trnl_its2_binary), colnames(trnl_common)),
+  drop = FALSE
+]
+trnl_its2_common <- trnl_its2_common[rownames(trnl_common), colnames(trnl_common), drop = FALSE]
+
+
+############################################################
+
+# Sanity check
+# Check row (sample) names
+samples_match <- identical(rownames(trnl_common), rownames(its2_common)) &&
+  identical(rownames(trnl_common), rownames(morph_common)) 
+
+# Check column (family) names
+families_match <- identical(colnames(trnl_common), colnames(its2_common)) &&
+  identical(colnames(trnl_common), colnames(morph_common))
+
+# Print results
+if (samples_match && families_match) {
+  message("✅ All sample and family names are identical and in the same order.")
+} else {
+  if (!samples_match) message("❌ Sample names or their order do not match.")
+  if (!families_match) message("❌ Family names or their order do not match.")
+}
+
+identical(rownames(trnl_its2_common), rownames(morph_common)) && identical(colnames(trnl_its2_common), colnames(morph_common))
+
+
+############################################################
+
+# Family count (identified at family level not like order, class levels)
+print(paste("trnl real family count:",
+            sum(colSums(trnl_common, na.rm = TRUE) > 0) - count_tax_levels(trnl_common)$total))
+
+print(paste("ITS2 real family count:",
+            sum(colSums(its2_common, na.rm = TRUE) > 0) - count_tax_levels(its2_common)$total))
+
+print(paste("trnl real family count:",
+            sum(colSums(morph_common, na.rm = TRUE) > 0) - count_tax_levels(morph_common)$total))
+############################################################
+
+
+# Prevalence (Count plot) for the Families that Morph can identify
+
+
+# Step 1: Compute total counts
+count_df <- data.frame(
+  Family = colnames(morph_common),
+  trnL = colSums(trnl_common[, colnames(morph_common), drop = FALSE]),
+  ITS2 = colSums(its2_common[, colnames(morph_common), drop = FALSE]),
+  Morph = colSums(morph_common)
+)
+
+count_df_trans <- as.data.frame(t(count_df))
+colnames(count_df_trans) <- as.character(count_df_trans[1, ])
+count_df_trans <- count_df_trans[-1, , drop = FALSE]
+
+# Step 2: Remove families where Morph count is 0
+count_df <- count_df %>% filter(Morph > 0)
+
+# Step 3: Convert to long format
+count_long <- count_df %>%
+  pivot_longer(cols = c("trnL", "ITS2", "Morph"), names_to = "Method", values_to = "Count")
+
+
+# Ensure Method is a factor with correct order
+count_long$Method <- factor(count_long$Method, levels = c("ITS2", "trnL", "Morph"))
+
+# Sort x axis by ascending Morph count
+count_long$Family <- factor(
+  count_long$Family,
+  levels = count_df$Family[rev(order(count_df$Morph))]
+)
+
+
+ggplot(count_long, aes(x = Family, y = Count / length(rownames(trnl_common)), color = Method)) +
+  geom_point(position = position_dodge(width = 0.2), size = 2) +
+  theme_minimal(base_family = "Helvetica") +
+  labs(
+    x = "Families Can Be Identified by Morphology",
+    y = "Prevalence (%)",
+    color = "Identified by:"
+  ) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1, size = 12),
+    axis.text.y = element_text(size = 12),
+    axis.title.x = element_text(size = 16, face = "bold"),
+    axis.title.y = element_text(size = 16, face = "bold"),
+    legend.text = element_text(size = 16),
+    legend.title = element_text(size = 16, face = "bold"),
+    text = element_text(family = "Helvetica")
+  ) +
+  scale_y_continuous(labels = function(x) x * 100) +
+  scale_color_manual(
+    values = c(
+      "ITS2" = "#00838F",
+      "trnL" = "#6A1B9A",
+      "Morph" = "#E64A19"
+    ),
+    breaks = c("ITS2", "trnL", "Morph"),
+    labels = c("ITS2", expression(italic("trnL")), "Morphology")
+  )
+
+
+ggsave(
+  "/Users/PhD_Process/The_Last_Process/The_Last_Writing/GitHub/Soil_Sample_Analysis/Family_Prevalence_Percent_4e-04.pdf",
+  width = 15,
+  height = 6,
+  device = "pdf"
+)
+
+############################################################
+############################################################
+
+# Families identified by each method, pairwise and all
+
+# Transpose and convert to integer
+df <- as.data.frame(t(count_df_trans))
+df[] <- lapply(df, as.integer)
+df <- df[!grepl("_", rownames(df)), , drop = FALSE]
+
+# Count method-wise
+trnl_count  <- sum(df$trnL  > 0)
+its2_count  <- sum(df$ITS2  > 0)
+morph_count <- sum(df$Morph > 0)
+
+# Pairwise
+trnl_its2   <- sum(df$trnL > 0 & df$ITS2 > 0)
+trnl_morph  <- sum(df$trnL > 0 & df$Morph > 0)
+its2_morph  <- sum(df$ITS2 > 0 & df$Morph > 0)
+
+# All three
+all_three   <- sum(df$trnL > 0 & df$ITS2 > 0 & df$Morph > 0)
+
+# Output
+cat("Identified by trnL: ", trnl_count, "\n")
+cat("Identified by ITS2: ", its2_count, "\n")
+cat("Identified by Morphology: ", morph_count, "\n")
+cat("Identified by trnL & ITS2: ", trnl_its2, "\n")
+cat("Identified by trnL & Morphology: ", trnl_morph, "\n")
+cat("Identified by ITS2 & Morphology: ", its2_morph, "\n")
+cat("Identified by all three: ", all_three, "\n")
+
+##################################################
+# Number of families (colsum>0) identified by each method for common samples
+
+print(paste("trnl real family count:",
+            length(colnames(trnl_common)[colSums(trnl_common) > 0]) -
+            count_tax_levels(trnl_common)$total))
+
+print(paste("ITS2 real family count:",
+            length(colnames(its2_common)[colSums(its2_common) > 0]) -
+            count_tax_levels(its2_common)$total))
+
+print(paste("morph real family count:",
+            length(colnames(morph_common)[colSums(morph_common) > 0]) -
+            count_tax_levels(morph_common)$total))
+##################################################
+
+library(ggVennDiagram)
+
+venn_data <- list(
+  "trnL"       = rownames(df)[df$trnL  > 0],
+  "ITS2"       = rownames(df)[df$ITS2  > 0],
+  "Morphology" = rownames(df)[df$Morph > 0]
+)
+
+venn_plot <- ggVennDiagram(
+  venn_data,
+  label_alpha = 0,
+  edge_size   = 1.2,
+  category_names = c(expression(italic("trnL")), "ITS2", "Morphology")
+) +
+  scale_fill_gradient(low = "#FFFFFF", high = "#B39DDB") +
+  ggtitle("Family-level Overlap for Common Samples (n=175)") +
+  theme(
+    legend.position = "none",
+    text = element_text(size = 16),
+    plot.title = element_text(size = 20, face = "bold", hjust = 0.5)
+  )
+venn_plot
+
+ggsave(
+  filename = "/Users/PhD_Process/The_Last_Process/The_Last_Writing/GitHub/Soil_Sample_Analysis/Families_Methods_Venn_4e-04.pdf",
+  plot     = venn_plot,
+  width    = 8,
+  height   = 6,
+  units    = "in"
+)
+
+
+#####################################################
+library("Biostrings")
+morph_1_trnl_0 <- df[df$Morph > 1 & df$trnL == 0, ]
+morph_1_its2_0 <- df[df$Morph > 1 & df$ITS2 == 0, ]
+
+
+trnl_db <- readDNAStringSet("/Users/PhD_Process/trnl_its2_DB_Paper/trnL_DB_Classification_and_Eval/DBs_dada2/Obitools_trnl_CH_NBC.fasta")
+its2_db <- readDNAStringSet("/Users/PhD_Process/trnl_its2_DB_Paper/ITS2_DBs/Obitools/Obi_ITS2_Combined_Final_dada2_NBC.fasta")
+
+# Print results
+cat("trnL DB total entries:", length(trnl_db), "\n")
+cat("ITS2 DB total entries:", length(its2_db), "\n")
+
+# Extract family names
+extract_family <- function(x) sapply(strsplit(x, ";"), function(parts) if(length(parts) >= 5) parts[5] else NA)
+trnl_families <- extract_family(names(trnl_db))
+its2_families <- extract_family(names(its2_db))
+
+# Count family entries
+trnl_family_counts <- as.data.frame(table(trnl_families), stringsAsFactors = FALSE)
+its2_family_counts <- as.data.frame(table(its2_families), stringsAsFactors = FALSE)
+colnames(trnl_family_counts) <- c("Family", "trnL_count")
+colnames(its2_family_counts) <- c("Family", "ITS2_count")
+
+# Target families
+morph_n_trnl_0_families <- rownames(df[df$Morph > 0 & df$trnL == 0, ])
+morph_n_its2_0_families <- rownames(df[df$Morph > 0 & df$ITS2 == 0, ])
+target_families <- union(morph_n_trnl_0_families, morph_n_its2_0_families)
+
+# Combine counts
+family_table <- data.frame(Family = target_families, stringsAsFactors = FALSE) %>%
+  left_join(trnl_family_counts, by = "Family") %>%
+  left_join(its2_family_counts, by = "Family") %>%
+  arrange(Family)
+
+family_table[is.na(family_table)] <- 0
+family_table$trnL_percent <- ( family_table$trnL_count * 100 ) / length(trnl_db)
+family_table$ITS2_percent <- ( family_table$ITS2_count * 100 ) / length(its2_db)
+
+#####################################################
+
+
+# Filter for families with Morph > 0
+filtered_df <- df[df$Morph > 0, ]
+
+# Sort by Morph descending
+filtered_df <- filtered_df[order(-filtered_df$Morph), ]
+
+# Convert to presence/absence
+presence_df <- filtered_df
+presence_df[] <- lapply(presence_df, function(x) as.integer(x > 0))
+
+# Add Family column
+presence_df$Family <- rownames(presence_df)
+
+# Reshape to long format
+presence_long <- pivot_longer(presence_df, cols = -Family, names_to = "Method", values_to = "Presence")
+
+# Rename Method
+presence_long$Method <- recode(presence_long$Method, Morph = "Morphology")
+
+# Set Method order (fix "Morph" label now changed to "Morphology")
+presence_long$Method <- factor(presence_long$Method, levels = c("ITS2", "trnL", "Morphology"))
+
+# Convert Presence to factor with label mapping
+presence_long$Presence <- factor(presence_long$Presence, levels = c(0,1), labels = c("Absent", "Present"))
+
+presence_long <- merge(expand.grid(Family = unique(count_long$Family[count_long$Count > 0]), Method = unique(presence_long$Method)), presence_long, all.x = TRUE)
+presence_long$Presence[is.na(presence_long$Presence)] <- "Absent"
+
+# Plot
+ggplot(presence_long, aes(x = Family, y = Method, fill = Presence)) +
+  geom_tile(color = "white") +
+  scale_fill_manual(values = c("Absent" = "white", "Present" = "steelblue"), name = "Presence:") +
+  scale_y_discrete(labels = c("ITS2", expression(italic("trnL")), "Morphology")) +
+  theme_minimal(base_family = "Helvetica") +
+  theme(
+    axis.text.x = element_text(size = 14, angle = 45, hjust = 1),
+    axis.text.y = element_text(face = "bold", size = 14),
+    legend.title = element_text(face = "bold", size = 14),
+    legend.text = element_text(size = 14),
+    plot.title = element_text(face = "bold", size = 14),
+    axis.title.x = element_text(size = 14),
+    axis.title.y = element_text(size = 14)
+  ) +
+  labs(
+    x = NULL,
+    y = NULL,
+    title = ""
+  )
+
+
+ggsave(
+  "/Users/PhD_Process/The_Last_Process/The_Last_Writing/GitHub/Soil_Sample_Analysis/Family_Comparison_Heatmap_4e-04.pdf",
+  width = 15,
+  height = 3,
+  device = "pdf"
+)
+
+############################################################
+############################################################
+
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(ggpubr)
+
+input_true_csv_path <- "/Users/PhD_Process/The_Last_Process/The_Last_Writing/chris_family_pollination_method_true.csv"
+
+pollination_true_df <- read.csv(input_true_csv_path, stringsAsFactors = FALSE)
+
+required_cols_vec <- c("Family", "Genus", "Method", "trnL", "ITS2", "Morph")
+missing_cols_vec <- setdiff(required_cols_vec, colnames(pollination_true_df))
+if (length(missing_cols_vec) > 0) {
+  stop(paste0("Missing required columns in _true.csv: ", paste(missing_cols_vec, collapse = ", ")))
+}
+
+long_true_df <- pivot_longer(
+  pollination_true_df,
+  cols = c("trnL", "ITS2", "Morph"),
+  names_to = "MethodType",
+  values_to = "Count"
+) %>%
+  filter(Method %in% c("Wind", "Other")) %>%
+  mutate(
+    SampleN = 175L,
+    Prevalence = (Count * 100) / SampleN
+  ) %>%
+  filter(!is.na(Count) & Count > 0)
+
+long_true_df$MethodType <- factor(long_true_df$MethodType, levels = c("trnL", "ITS2", "Morph"))
+
+wilcox_p_df <- long_true_df %>%
+  group_by(MethodType) %>%
+  summarise(
+    p = wilcox.test(Count ~ Method, exact = FALSE)$p.value,
+    .groups = "drop"
+  ) %>%
+  mutate(
+    y.position = 110,
+    label = paste0("p = ", signif(p, 3)),
+    group1 = MethodType,
+    group2 = MethodType
+  )
+
+ggplot(long_true_df, aes(x = MethodType, y = Prevalence, fill = Method)) +
+  geom_boxplot(outlier.shape = NA, alpha = 0.8, position = position_dodge(width = 0.75)) +
+  geom_jitter(
+    position = position_jitterdodge(jitter.width = 0.2, dodge.width = 0.75),
+    size = 0.5,
+    alpha = 0.6
+  ) +
+  stat_pvalue_manual(
+    data = wilcox_p_df,
+    label = "label",
+    y.position = "y.position",
+    xmin = "group1",
+    xmax = "group2",
+    tip.length = 0,
+    size = 4,
+    inherit.aes = FALSE
+  ) +
+  scale_fill_manual(values = c("Wind" = "skyblue", "Other" = "gray")) +
+  theme_minimal(base_family = "Helvetica") +
+  theme(
+    axis.text = element_text(size = 14),
+    axis.title = element_text(size = 16, face = "bold"),
+    legend.title = element_text(size = 14, face = "bold"),
+    legend.text = element_text(size = 12),
+    plot.caption = element_text(face = "bold", size = 12),
+    legend.position = "bottom",
+    plot.title = element_text(size = 18, face = "bold", hjust = 0.5)
+  ) +
+  labs(
+    title = "Common Dispersal Pattern vs Prevalence",
+    x = NULL,
+    y = "Prevalence (%)",
+    fill = "Mode of Dispersal:",
+    caption = "Mann-Whitney U test"
+  ) +
+  scale_y_continuous(limits = c(0, 110), breaks = seq(0, 100, by = 20)) +
+  scale_x_discrete(labels = c(
+    trnL = "trnL",
+    ITS2 = "ITS2",
+    Morph = "Morphology"
+  ))
+
+
+ggsave(
+  "/Users/PhD_Process/The_Last_Process/The_Last_Writing/GitHub/Soil_Sample_Analysis/Mode_of_Dispersal_4e-04.pdf",
+  width = 6,
+  height = 6,
+  device = "pdf"
+)
+
+#################################################################
+#################################################################
+```
+
+# Sample-level Jaccard dissimilarity
+
+Compare the paired dissimilarities across methods and show selected soil samples as examples.
+
+
+```{R}
+
+
+#################################################################
+#################################################################
+
+# Calculate Jaccard Dissimilarity
+
+library(vegan)
+
+jaccard_trnl_morph <- data.frame(
+  Sample = rownames(morph_common),
+  jaccard = diag(as.matrix(vegdist(rbind(trnl_common, morph_common), method = "jaccard", binary = TRUE))[
+    1:nrow(trnl_common),
+    (nrow(trnl_common) + 1):(2 * nrow(trnl_common))
+  ])
+)
+
+jaccard_its2_morph <- data.frame(
+  Sample = rownames(morph_common),
+  jaccard = diag(as.matrix(vegdist(rbind(its2_common, morph_common), method = "jaccard", binary = TRUE))[
+    1:nrow(its2_common),
+    (nrow(its2_common) + 1):(2 * nrow(its2_common))
+  ])
+)
+
+
+jaccard_trnl_its2_morph <- data.frame(
+  Sample = rownames(trnl_its2_common),
+  jaccard = diag(as.matrix(vegdist(rbind(trnl_its2_common, morph_common), method = "jaccard", binary = TRUE))[
+    1:nrow(trnl_its2_common),
+    (nrow(trnl_its2_common) + 1):(2 * nrow(trnl_its2_common))
+  ])
+)
+
+jaccard_trnl_its2 <- data.frame(
+  Sample = rownames(trnl_common),
+  jaccard = diag(as.matrix(vegdist(rbind(trnl_common, its2_common), method = "jaccard", binary = TRUE))[
+    1:nrow(trnl_common),
+    (nrow(trnl_common) + 1):(2 * nrow(trnl_common))
+  ])
+)
+
+cat("Jaccard Median (trnL vs morph):", median(jaccard_trnl_morph$jaccard, na.rm = TRUE), "\n")
+cat("Jaccard Median (ITS2 vs morph):", median(jaccard_its2_morph$jaccard, na.rm = TRUE), "\n")
+cat("Jaccard Median (trnL+ITS2 vs morph):", median(jaccard_trnl_its2_morph$jaccard, na.rm = TRUE), "\n")
+cat("Jaccard Median (trnL vs ITS2):", median(jaccard_trnl_its2$jaccard, na.rm = TRUE), "\n")
+
+#################################################################
+#################################################################
+
+morph_sample_family_presence_count <- data.frame(
+  Sample = rownames(morph_common),
+  Family_Count = rowSums(morph_common)
+)
+
+its2_sample_family_presence_count <- data.frame(
+  Sample = rownames(its2_common),
+  Family_Count = rowSums(its2_common)
+)
+
+trnl_sample_family_presence_count <- data.frame(
+  Sample = rownames(trnl_common),
+  Family_Count = rowSums(trnl_common)
+)
+
+trnl_its2_sample_family_presence_count <- data.frame(
+  Sample = rownames(trnl_its2_common),
+  Family_Count = rowSums(trnl_its2_common)
+)
+
+hist(morph_sample_family_presence_count$Family_Count, breaks=50)
+median(morph_sample_family_presence_count$Family_Count)
+
+morph_sample_family_presence_count$ITS2_Family_Count <- its2_sample_family_presence_count$Family_Count[
+  match(morph_sample_family_presence_count$Sample, its2_sample_family_presence_count$Sample)
+]
+
+morph_sample_family_presence_count$trnL_Family_Count <- trnl_sample_family_presence_count$Family_Count[
+  match(morph_sample_family_presence_count$Sample, trnl_sample_family_presence_count$Sample)
+]
+
+morph_sample_family_presence_count$trnL_ITS2_Family_Count <- trnl_its2_sample_family_presence_count$Family_Count[
+  match(morph_sample_family_presence_count$Sample, trnl_its2_sample_family_presence_count$Sample)
+]
+
+#  Jacard index (Pairwise measurement method comparison)
+
+
+morph_sample_family_presence_count$jacc_its2_morph <- jaccard_its2_morph$jaccard[
+  match(morph_sample_family_presence_count$Sample, jaccard_its2_morph$Sample)
+]
+
+morph_sample_family_presence_count$jacc_trnl_morph <- jaccard_trnl_morph$jaccard[
+  match(morph_sample_family_presence_count$Sample, jaccard_trnl_morph$Sample)
+]
+
+morph_sample_family_presence_count$jacc_trnl_its2 <- jaccard_trnl_its2$jaccard[
+  match(morph_sample_family_presence_count$Sample, jaccard_trnl_its2$Sample)
+]
+
+morph_sample_family_presence_count$jacc_trnl_its2_morph <- jaccard_trnl_its2_morph$jaccard[
+  match(morph_sample_family_presence_count$Sample, jaccard_trnl_its2_morph$Sample)
+]
+
+# Plot Jaccard Dissimilarity
+
+library(ggplot2)
+library(gridExtra)
+
+x_limits <- c(0, 1)
+breaks_seq <- seq(0, 1, length.out = 101)  # 100 breaks → 100 bins
+
+y_limits <- c(0, max(
+  hist(morph_sample_family_presence_count$jacc_its2_morph, plot = FALSE, breaks = breaks_seq)$counts,
+  hist(morph_sample_family_presence_count$jacc_trnl_morph, plot = FALSE, breaks = breaks_seq)$counts,
+  hist(morph_sample_family_presence_count$jacc_trnl_its2, plot = FALSE, breaks = breaks_seq)$counts,
+  hist(morph_sample_family_presence_count$jacc_trnl_its2_morph, plot = FALSE, breaks = breaks_seq)$counts
+))
+
+plot_its2_morph <- ggplot(morph_sample_family_presence_count, aes(x = jacc_its2_morph)) +
+  geom_histogram(breaks = breaks_seq, fill = "steelblue", color = "black", alpha = 0.8) +
+  labs(
+    title = "ITS2 vs Morphology",
+    x = "",
+    y = ""
+  ) +
+  scale_x_continuous(limits = x_limits, breaks = seq(0, 1, 0.05)) +
+  scale_y_continuous(limits = y_limits) +
+  theme_minimal(base_size = 14, base_family = "Helvetica") +
+  theme(
+    plot.title = element_text(size = 14),
+    axis.title = element_text(size = 14),
+    axis.text = element_text(size = 14)
+  )
+
+plot_trnl_morph <- ggplot(morph_sample_family_presence_count, aes(x = jacc_trnl_morph)) +
+  geom_histogram(breaks = breaks_seq, fill = "firebrick", color = "black", alpha = 0.8) +
+  labs(
+    title = expression(italic("trnL")*" vs Morphology"),
+    x = "",
+    y = "Sample Count"
+  ) +
+  scale_x_continuous(limits = x_limits, breaks = seq(0, 1, 0.05)) +
+  scale_y_continuous(limits = y_limits) +
+  theme_minimal(base_size = 14, base_family = "Helvetica") +
+  theme(
+    plot.title = element_text(size = 14),
+    axis.title.x = element_text(size = 14),
+    axis.title.y = element_text(face = "bold", size = 14),
+    axis.text = element_text(size = 14)
+  )
+
+
+plot_trnl_its2_morph <- ggplot(morph_sample_family_presence_count, aes(x = jacc_trnl_its2_morph)) +
+  geom_histogram(breaks = breaks_seq, fill = "darkgreen", color = "black", alpha = 0.8) +
+  labs(
+    title = expression(italic("trnL")*" and ITS2 vs Morph"),
+    x = "Jaccard Dissimilarity",
+    y = ""
+  ) +
+  scale_x_continuous(limits = x_limits, breaks = seq(0, 1, 0.05)) +
+  scale_y_continuous(limits = y_limits) +
+  theme_minimal(base_size = 14, base_family = "Helvetica") +
+  theme(
+    plot.title = element_text(size = 14),
+    axis.title.x = element_text(face = "bold", size = 14),
+    axis.title.y = element_text(size = 14),
+    axis.text = element_text(size = 14)
+  )
+
+plot_trnl_its2 <- ggplot(morph_sample_family_presence_count, aes(x = jacc_trnl_its2)) +
+  geom_histogram(breaks = breaks_seq, fill = "pink", color = "black", alpha = 0.8) +
+  labs(
+    title = expression(italic("trnL")*" vs ITS2"),
+    x = "",
+    y = "Sample Count"
+  ) +
+  scale_x_continuous(limits = x_limits, breaks = seq(0, 1, 0.05)) +
+  scale_y_continuous(limits = y_limits) +
+  theme_minimal(base_size = 14, base_family = "Helvetica") +
+  theme(
+    plot.title = element_text(size = 14),
+    axis.title.x = element_text(size = 14),
+    axis.title.y = element_text(face = "bold", size = 14),
+    axis.text = element_text(size = 14)
+  )
+
+grid.arrange(plot_its2_morph, plot_trnl_morph, plot_trnl_its2_morph, ncol = 1)
+
+df_long <- data.frame(
+  value = c(
+    morph_sample_family_presence_count$jacc_trnl_morph,
+    morph_sample_family_presence_count$jacc_its2_morph,
+    morph_sample_family_presence_count$jacc_trnl_its2_morph,
+    morph_sample_family_presence_count$jacc_trnl_its2),
+  group = factor(
+    rep(
+      c(
+        "trnL vs Morph",
+        "ITS2 vs Morph",
+        "trnL and ITS2 vs Morph",
+        "trnL vs ITS2"
+      ),
+      each = nrow(morph_sample_family_presence_count)
+    ),
+    levels = c(
+      "trnL vs Morph",
+      "ITS2 vs Morph",
+      "trnL and ITS2 vs Morph",
+      "trnL vs ITS2"
+    )
+  )
+)
+
+
+
+# Friedman test (4 paired conditions)
+friedman_all <- friedman.test(
+  as.matrix(
+    morph_sample_family_presence_count[, c(
+      "jacc_trnl_morph",
+      "jacc_its2_morph",
+      "jacc_trnl_its2_morph",
+      "jacc_trnl_its2"
+    )]
+  )
+)
+
+library(ggplot2)
+library(ggpubr)
+
+# posthoc on ALL 4 groups (so the object exists), then FILTER to only the 3 Morph-anchored comparisons
+posthoc_all <- pairwise.wilcox.test(
+  x = c(
+    morph_sample_family_presence_count$jacc_trnl_morph,
+    morph_sample_family_presence_count$jacc_its2_morph,
+    morph_sample_family_presence_count$jacc_trnl_its2_morph,
+    morph_sample_family_presence_count$jacc_trnl_its2
+  ),
+  g = factor(
+    rep(
+      c("trnL vs Morph","ITS2 vs Morph","trnL and ITS2 vs Morph", "trnL vs ITS2"),
+      each = nrow(morph_sample_family_presence_count)
+    ),
+    levels = c("trnL vs Morph","ITS2 vs Morph","trnL and ITS2 vs Morph", "trnL vs ITS2")
+  ),
+  paired = TRUE,
+  p.adjust.method = "holm"
+)
+
+tested_groups <- c("trnL vs Morph","ITS2 vs Morph","trnL and ITS2 vs Morph","trnL vs ITS2")
+
+sig_df <- na.omit(as.data.frame(as.table(posthoc_all$p.value)))
+colnames(sig_df) <- c("group1","group2","p")
+sig_df <- sig_df[sig_df$group1 %in% tested_groups & sig_df$group2 %in% tested_groups, , drop = FALSE]
+
+sig_df$label <- ifelse(
+  sig_df$p < 1e-3, "***",
+  ifelse(sig_df$p < 1e-2, "**",
+         ifelse(sig_df$p < 5e-2, "*", "ns"))
+)
+
+sig_df <- sig_df[sig_df$p < 0.05, , drop = FALSE]
+
+sig_df$y.position <- seq(1.3, 1.3 + 0.1*(nrow(sig_df)-1), length.out = nrow(sig_df))
+
+jaccard_index <- ggplot(df_long, aes(x = group, y = value, fill = group)) +
+  geom_violin(trim = FALSE, alpha = 0.7) +
+  geom_boxplot(width = 0.1, fill = "white", outlier.shape = NA) +
+  geom_jitter(width = 0.15, size = 0.2, alpha = 0.6) +
+  scale_fill_manual(values = c("firebrick","steelblue","darkgreen","pink")) +
+  scale_x_discrete(labels = c(
+    "trnL vs Morph" = expression(italic("trnL")*" vs Morph"),
+    "ITS2 vs Morph" = "ITS2 vs Morph",
+    "trnL and ITS2 vs Morph" = expression(italic("trnL")*" + ITS2 vs Morph"),
+    "trnL vs ITS2" = expression(italic("trnL")*" vs ITS2")
+  )) +
+  scale_y_continuous(limits = c(-0.10, 2), breaks = seq(0, 1, 0.25))+
+  labs(x = "", y = "Jaccard Dissimilarity", title = "") +
+  theme_minimal(base_family = "Helvetica", base_size = 14) +
+  theme(plot.title = element_text(face = "bold", size = 16, hjust = 0.5),
+        legend.position = "none")
+
+jaccard_index_sig <- jaccard_index +
+  stat_pvalue_manual(
+    sig_df,
+    label = "label",
+    y.position = "y.position",
+    tip.length = 0.02,
+    bracket.size = 0.6,
+    size = 5,
+    fontface = "bold"
+  )
+
+
+
+
+jaccard_index_sig
+ggsave(
+  "/Users/PhD_Process/The_Last_Process/The_Last_Writing/GitHub/Soil_Sample_Analysis/Jaccard_Index_pval_4e-04.pdf",
+  plot = jaccard_index_sig,
+  width = 8,
+  height = 6,
+  device = "pdf"
+)
+
+
+#################################################################
+#################################################################
+
+# Now try to figure out which sample is typical
+# "Sample35", "Sample87", "Sample157"
+median(morph_sample_family_presence_count$jacc_trnl_morph)
+median(morph_sample_family_presence_count$jacc_its2_morph)
+
+library(ggplot2)
+library(reshape2)
+library(cowplot)
+
+target_samples <- c("Sample35", "Sample87", "Sample157")
+
+make_sample_plot <- function(sample_id, legend_flag = FALSE) {
+  families_present <- colnames(morph_common)[
+    morph_common[sample_id, ] == 1 |
+      trnl_common[sample_id, ] == 1 |
+      its2_common[sample_id, ] == 1
+  ]
+  
+  df <- data.frame(
+    Family = families_present,
+    Morphology = as.integer(morph_common[sample_id, families_present]),
+    trnL = as.integer(trnl_common[sample_id, families_present]),
+    ITS2 = as.integer(its2_common[sample_id, families_present])
+  )
+  
+  family_order <- df$Family[order(-df$Morphology)]
+  
+  presence_long <- melt(df, id.vars = "Family", variable.name = "Method", value.name = "Presence")
+  presence_long$Method <- factor(presence_long$Method, levels = c("Morphology", "trnL", "ITS2"))
+  presence_long$Presence <- factor(presence_long$Presence, levels = c(0, 1), labels = c("Absent", "Present"))
+  presence_long$Family <- factor(presence_long$Family, levels = rev(family_order))
+  
+  ggplot(presence_long, aes(x = Method, y = Family, fill = Presence)) +
+    geom_tile(color = "white", linewidth = 0.3) +
+    scale_fill_manual(
+      values = c("Absent" = "white", "Present" = "steelblue"),
+      name = "Presence:",  # legend title
+      guide = if (legend_flag) guide_legend(title.position = "top") else "none"  # toggle legend
+    ) +
+    scale_x_discrete(labels = c("Morphology" = "Morph", "trnL" = expression(italic("trnL")), "ITS2" = "ITS2")) +
+    labs(title = sample_id, x = NULL, y = NULL) +
+    theme_minimal(base_family = "Helvetica", base_size = 14) +
+    theme(
+      axis.text.x = element_text(size = 14, face = "bold", angle = 0, hjust = 0.5),
+      axis.text.y = element_text(size = 12, face = "bold"),
+      legend.title = element_text(size = 14, face = "bold"),  # legend title style
+      legend.text = element_text(size = 12),  # legend label style
+      plot.title = element_text(size = 16, face = "bold", hjust = 0.5)
+    )
+}
+
+# plots without legends
+plots <- lapply(target_samples, make_sample_plot, legend_flag = FALSE)
+
+# legend plot to extract
+# legend_plot <- make_sample_plot("Sample_35", legend_flag = TRUE)
+# legend_only <- get_legend(legend_plot)  # extracted legend
+
+# combine plots (no legend yet)
+combined <- plot_grid(plotlist = plots, nrow = 1, rel_widths = c(1, 1, 1))
+
+# final with legend
+# final <- plot_grid(combined, legend_only, ncol = 2, rel_widths = c(3, 0.25))  # add legend far right
+
+# print(final)
+print(combined)
+
+ggsave(
+  "/Users/PhD_Process/The_Last_Process/The_Last_Writing/GitHub/Soil_Sample_Analysis/Typical_Samples_4e-04.pdf",
+  width = 12,
+  height = 10,
+  device = "pdf"
+)
+```
+
+# Observed and expected co-detection
+
+
+```{R}
+set.seed(1984)
+
+library("ggrepel")
+compare_pairwise_agreement <- function(df1, df2, df_agreement, name_prefix, n_perm = 9999) {
+  common_samples  <- intersect(rownames(df1), rownames(df2))
+  # common_families <- intersect(colnames(df1), colnames(df2)) #all families bc of the same dimensionality
+  common_families <- intersect(
+  colnames(df1)[colSums(df1) > 0],
+  colnames(df2)[colSums(df2) > 0]
+) # common families
+  assign(paste0("c_s_", name_prefix), length(common_samples), envir = .GlobalEnv)
+  assign(paste0("c_f_", name_prefix), length(common_families), envir = .GlobalEnv)
+  
+  df1 <- df1[common_samples, common_families, drop = FALSE]
+  df2 <- df2[common_samples, common_families, drop = FALSE]
+  df2 <- df2[, colnames(df1), drop = FALSE]
+  
+  total_samples <- length(rownames(trnl_common))
+  
+  observed_raw <- colSums(df1 * df2)
+  expected_raw <- (colSums(df1) * colSums(df2)) / nrow(df1)
+  
+  observed <- observed_raw / total_samples * 100
+  expected <- expected_raw / total_samples * 100
+  
+  perm_matrix_raw <- replicate(n_perm, {
+    shuffled <- df2[sample(seq_len(nrow(df2))), , drop = FALSE]
+    colSums(df1 * shuffled)
+  })
+  if (nrow(perm_matrix_raw) != length(observed_raw)) perm_matrix_raw <- t(perm_matrix_raw)
+  perm_matrix <- perm_matrix_raw / total_samples * 100
+  
+  p_values <- (rowSums(perm_matrix >= observed) + 1) / (n_perm + 1)
+  q_values <- p.adjust(p_values, method = "holm")
+
+  data.frame(
+    Family   = common_families,
+    Expected = expected,
+    Observed = observed,
+    Pvalue   = p_values,
+    Qvalue = q_values
+  )
+}
+
+agreement_trnl_its2  <- compare_pairwise_agreement(trnl_common, its2_common, data.frame(), "trnl_its2")
+agreement_trnl_morph <- compare_pairwise_agreement(trnl_common, morph_common, data.frame(), "trnl_morph")
+agreement_its2_morph <- compare_pairwise_agreement(its2_common, morph_common, data.frame(), "its2_morph")
+agreement_trnl_its2_morph <- compare_pairwise_agreement(trnl_its2_common, morph_common, data.frame(), "trnl_its2_morph")
+
+plot_expected_vs_observed <- function(df, title_text, pair_id, range_max = 100) {
+  cutoff_name <- paste0("c_s_", pair_id)
+  cutoff_value <- if (exists(cutoff_name, envir = .GlobalEnv)) get(cutoff_name, envir = .GlobalEnv) else 10
+  cutoff_percent <- 10
+  
+  df$Significant <- ifelse(df$Qvalue < 0.05, "p < 0.05", "ns")
+  
+  ggplot(df, aes(x = Expected, y = Observed)) +
+    geom_point(aes(color = Significant), size = 3, alpha = 0.9) +
+    geom_text_repel(
+      aes(label = ifelse(Observed >= cutoff_percent & Observed > Expected, Family, "")),
+      size = 3.5, color = "black", max.overlaps = 50, box.padding = 0.4
+    ) +
+    geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "red") +
+    geom_hline(yintercept = cutoff_percent, linetype = "dashed", color = "lightblue", linewidth = 0.8) +
+    ggplot2::annotate("text",
+                      x = range_max * 0.95,
+                      y = cutoff_percent + 2,
+                      label = "10% cutoff",
+                      color = "lightblue4",
+                      hjust = 1,
+                      vjust = 0,
+                      size = 4
+    ) +
+    scale_color_manual(values = c("p < 0.05" = "#D55E00", "ns" = "#2E86AB")) +
+    scale_x_continuous(name = "Expected (%)", limits = c(0, range_max), breaks = seq(0, range_max, 20)) +
+    scale_y_continuous(name = "Observed (%)", limits = c(0, range_max), breaks = seq(0, range_max, 20)) +
+    ggtitle(title_text) +
+    theme_bw(base_size = 14) +
+    theme(
+      plot.title = element_text(face = "bold", hjust = 0.5, size = 16),
+      axis.title = element_text(face = "bold"),
+      axis.text  = element_text(size = 12, color = "black"),
+      legend.title = element_blank(),
+      legend.position = "top",
+      panel.grid.major = element_line(color = "gray85"),
+      panel.grid.minor = element_blank()
+    )
+}
+
+
+trnl_morph_plot <- plot_expected_vs_observed(
+  agreement_trnl_morph,
+  bquote("Expected vs Observed -" ~ italic("trnL") ~ "vs Morph."),
+  "trnl_morph",
+  range_max = 100
+)
+
+# ggsave(
+#   "/Users/PhD_Process/The_Last_Process/The_Last_Writing/GitHub/Soil_Sample_Analysis/trnl_morph_expected_vs_observed_4e-04.pdf",
+#   plot = trnl_morph_plot,
+#   width = 6,
+#   height = 6,
+#   device = "pdf"
+# )
+
+trnl_its2_plot <- plot_expected_vs_observed(
+  agreement_trnl_its2,
+  bquote("Expected vs Observed -" ~ italic("trnL") ~ "vs ITS2"),
+  "trnl_its2",
+  range_max = 100
+)
+
+# ggsave(
+#   "/Users/PhD_Process/The_Last_Process/The_Last_Writing/GitHub/Soil_Sample_Analysis/trnl_its2_expected_vs_observed_4e-04.pdf",
+#   plot = trnl_its2_plot,
+#   width = 8,
+#   height = 6,
+#   device = "pdf"
+# )
+
+its2_morph_plot <-plot_expected_vs_observed(
+  agreement_its2_morph,
+  bquote("Expected vs Observed - ITS2 vs Morph."),
+  "its2_morph",
+  range_max = 100
+)
+
+# ggsave(
+#   "/Users/PhD_Process/The_Last_Process/The_Last_Writing/GitHub/Soil_Sample_Analysis/its2_morph_expected_vs_observed_4e-04.pdf",
+#   plot = its2_morph_plot,
+#   width = 8,
+#   height = 6,
+#   device = "pdf"
+# )
+
+trnl_its2_morph_plot <- plot_expected_vs_observed(
+  agreement_trnl_its2_morph,
+  bquote("Expected vs Observed - " ~ italic("trnL") ~ " and ITS2 vs Morph"),
+  "trnl_its2_morph",
+  range_max = 100
+)
+# 
+# ggsave(
+#   "/Users/PhD_Process/The_Last_Process/The_Last_Writing/GitHub/Soil_Sample_Analysis/trnl_its2_morph_expected_vs_observed_4e-04.pdf",
+#   plot = trnl_its2_morph_plot,
+#   width = 8,
+#   height = 6,
+#   device = "pdf"
+# )
+
+sum(agreement_trnl_morph$Observed > agreement_trnl_morph$Expected)
+sum(agreement_trnl_its2$Observed > agreement_trnl_its2$Expected)
+sum(agreement_its2_morph$Observed > agreement_its2_morph$Expected)
+sum(agreement_trnl_its2_morph$Observed > agreement_trnl_its2_morph$Expected)
+
+sum(agreement_trnl_morph$Qvalue < 0.05)
+(sum(agreement_trnl_morph$Qvalue < 0.05) * 100) / nrow(agreement_trnl_morph)
+sum(agreement_its2_morph$Qvalue < 0.05)
+(sum(agreement_its2_morph$Qvalue < 0.05) * 100) / nrow(agreement_its2_morph)
+sum(agreement_trnl_its2$Qvalue < 0.05)
+(sum(agreement_trnl_its2$Qvalue < 0.05) * 100) / nrow(agreement_trnl_its2)
+sum(agreement_trnl_its2_morph$Qvalue < 0.05)
+(sum(agreement_trnl_its2_morph$Qvalue < 0.05) * 100) / nrow(agreement_trnl_its2_morph)
+
+library(ggplot2)
+library(dplyr)
+library(ggrepel)
+
+library(ggplot2)
+library(dplyr)
+library(ggrepel)
+
+df_all <- bind_rows(
+  mutate(agreement_trnl_morph, pair = "trnL vs Morph"),
+  mutate(agreement_trnl_its2, pair = "trnL vs ITS2"),
+  mutate(agreement_trnl_its2_morph, pair = "trnL and ITS2 vs Morph"),
+  mutate(agreement_its2_morph, pair = "ITS2 vs Morph")
+)
+
+df_all$pair <- factor(
+  df_all$pair,
+  levels = c("trnL vs Morph", "ITS2 vs Morph", "trnL and ITS2 vs Morph", "trnL vs ITS2")
+)
+
+pair_labels <- c(
+  "trnL vs Morph" = "italic('trnL')~'vs Morph'",
+  "ITS2 vs Morph" = "'ITS2 vs Morph'",
+  "trnL and ITS2 vs Morph" = "italic('trnL')~'+ ITS2 vs Morph'",
+  "trnL vs ITS2" = "italic('trnL')~'vs ITS2'"
+)
+
+cutoff_percent <- 10
+
+df_all$Significant <- ifelse(df_all$Qvalue < 0.05, "p < 0.05", "ns")
+
+
+df_cutoff_label <- data.frame(
+  x_pos = 100,
+  y_pos = cutoff_percent,
+  cutoff_text = "10% cutoff"
+)
+
+ggplot(df_all, aes(x = Expected, y = Observed)) +
+  geom_point(aes(color = Significant), size = 3, alpha = 0.9) +
+  geom_text_repel(
+    aes(label = ifelse(Observed >= cutoff_percent & Observed > Expected, Family, "")),
+    size = 3.5,
+    color = "black",
+    max.overlaps = 50,
+    box.padding = 0.4
+  ) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "red") +
+  geom_hline(
+    yintercept = cutoff_percent,
+    linetype = "dashed",
+    color = "blue",
+    linewidth = 0.3
+  ) +
+  geom_text(
+    data = df_cutoff_label,
+    aes(x = x_pos, y = y_pos, label = cutoff_text),
+    inherit.aes = FALSE,
+    size = 4,
+    hjust = 1,
+    vjust = -0.4,
+    color = "blue"
+  ) +
+  facet_wrap(~ pair, nrow = 2, labeller = as_labeller(pair_labels, label_parsed)) +
+  scale_x_continuous(limits = c(0, 100)) +
+  scale_y_continuous(limits = c(0, 100)) +
+  scale_color_manual(values = c("p < 0.05" = "#D55E00", "ns" = "#2E86AB")) +
+  labs(x = "Expected (%)", y = "Observed (%)", color = "") +
+  theme_bw(base_size = 14) +
+  theme(
+    strip.background = element_blank(),
+    strip.text       = element_text(size = 14),
+    legend.position  = "top"
+  ) ->
+  combined_plot
+
+combined_plot
+
+
+
+ggsave(
+  "/Users/PhD_Process/The_Last_Process/The_Last_Writing/GitHub/Soil_Sample_Analysis/combined_expected_vs_observed_4e-04.pdf",
+  plot = combined_plot,
+  width = 8,
+  height = 8,
+  device = "pdf"
+)
+
+# agreement between trnl-morph
+cat("trnL vs Morph: ", sum(agreement_trnl_morph$Qvalue < 0.05, na.rm = TRUE), " out of ", nrow(agreement_trnl_morph), " (", round(sum(agreement_trnl_morph$Qvalue < 0.05, na.rm = TRUE) * 100 / nrow(agreement_trnl_morph), 2), "%) significant (P < 0.05)\n", sep = "")
+
+# agreement between ITS2-morph
+cat("ITS2 vs Morph: ", sum(agreement_its2_morph$Qvalue < 0.05, na.rm = TRUE), " out of ", nrow(agreement_its2_morph), " (", round(sum(agreement_its2_morph$Qvalue < 0.05, na.rm = TRUE) * 100 / nrow(agreement_its2_morph), 2), "%) significant (P < 0.05)\n", sep = "")
+
+# agreement between trnl-ITS2
+cat("trnL vs ITS: ", sum(agreement_trnl_its2$Qvalue < 0.05, na.rm = TRUE), " out of ", nrow(agreement_trnl_its2), " (", round(sum(agreement_trnl_its2$Qvalue < 0.05, na.rm = TRUE) * 100 / nrow(agreement_trnl_its2), 2), "%) significant (P < 0.05)\n", sep = "")
+
+```
+
+# Jensen–Shannon divergence of relative abundances
+
+Compare the family-level abundance profiles for soil samples shared by all
+four methods. Align the union of detected families across methods, fill missing
+family columns with zeros, and normalize each sample's profile to sum to one.
+Each point is a soil sample. Divergence is measured in bits, with 0 for
+identical profiles and 1 for profiles with no families in common.
+The paired Wilcoxon tests use Holm-adjusted p-values.
+
+```{r jsd-relative-abundance}
+JSD_table <- local({
+  profiles <- list(
+    trnL = trnl_RA,
+    ITS2 = its2_RA,
+    Combined = trnl_its2_RA,
+    Morphology = morph_RA
+  )
+  samples <- Reduce(intersect, lapply(profiles, rownames))
+  families <- Reduce(union, lapply(profiles, colnames))
+  aligned <- lapply(profiles, function(profile) {
+    values <- as.matrix(profile[samples, , drop = FALSE])
+    if (any(!is.finite(values) | values < 0)) {
+      stop("Relative abundances must be finite and nonnegative.")
+    }
+    padded <- matrix(0, length(samples), length(families),
+                     dimnames = list(samples, families))
+    padded[, colnames(values)] <- values
+    padded
+  })
+
+  positive_totals <- Reduce(`&`, lapply(aligned, function(profile) {
+    rowSums(profile) > 0
+  }))
+  if (!any(positive_totals)) {
+    stop("No shared soil samples have positive relative abundances for all four methods.")
+  }
+  probabilities <- lapply(aligned, function(profile) {
+    profile <- profile[positive_totals, , drop = FALSE]
+    sweep(profile, 1, rowSums(profile), "/")
+  })
+
+  entropy <- function(profile) {
+    positive <- profile > 0
+    profile[positive] <- -profile[positive] * log2(profile[positive])
+    rowSums(profile)
+  }
+  jsd_per_sample <- function(left, right) {
+    divergence <- entropy((left + right) / 2) - (entropy(left) + entropy(right)) / 2
+    pmax(0, pmin(1, divergence))
+  }
+
+  data.frame(
+    Sample = rownames(probabilities$Morphology),
+    JSD_trnl = jsd_per_sample(probabilities$Morphology, probabilities$trnL),
+    JSD_its2 = jsd_per_sample(probabilities$Morphology, probabilities$ITS2),
+    JSD_trnl_its2_combined = jsd_per_sample(probabilities$Morphology, probabilities$Combined),
+    JSD_trnl_its2 = jsd_per_sample(probabilities$trnL, probabilities$ITS2)
+  )
+})
+
+# long format for plotting + paired testing
+df_long <- JSD_table %>%
+  pivot_longer(
+    cols = c(JSD_trnl, JSD_its2, JSD_trnl_its2_combined, JSD_trnl_its2),
+    names_to = "group_raw",
+    values_to = "value"
+  ) %>%
+  mutate(
+    group = recode(
+      group_raw,
+      "JSD_trnl" = "trnL vs Morph",
+      "JSD_its2" = "ITS2 vs Morph",
+      "JSD_trnl_its2_combined" = "trnL and ITS2 vs Morph",
+      "JSD_trnl_its2" = "trnL vs ITS2"
+    ),
+    group = factor(group, levels = c("trnL vs Morph", "ITS2 vs Morph", "trnL and ITS2 vs Morph", "trnL vs ITS2"))
+  ) %>%
+  select(Sample, group, value) %>%
+  filter(!is.na(value))
+
+# wide for paired comparisons
+df_wide <- df_long %>%
+  pivot_wider(names_from = group, values_from = value)
+
+group_levels <- levels(df_long$group) # if compare all
+# group_levels <- c("trnL vs Morph", "ITS2 vs Morph", "trnL and ITS2 vs Morph") # if compare morph vs metabarcoding
+pair_mat <- combn(group_levels, 2)
+
+raw_p_vec <- apply(pair_mat, 2, function(pair_vec) {
+  v1 <- df_wide[[pair_vec[1]]]
+  v2 <- df_wide[[pair_vec[2]]]
+  keep_pair <- !is.na(v1) & !is.na(v2)
+  if (sum(keep_pair) < 2) return(NA_real_)
+  suppressWarnings(wilcox.test(v1[keep_pair], v2[keep_pair], paired = TRUE, exact = FALSE)$p.value)
+})
+
+adj_p_vec <- p.adjust(raw_p_vec, method = "holm")
+
+sig_df <- data.frame(
+  group1 = pair_mat[1, ],
+  group2 = pair_mat[2, ],
+  p = as.numeric(adj_p_vec),
+  stringsAsFactors = FALSE
+)
+
+sig_df$p <- ifelse(is.na(sig_df$p), 1, sig_df$p)
+
+sig_df$label <- ifelse(
+  sig_df$p < 1e-3, "***",
+  ifelse(sig_df$p < 1e-2, "**",
+         ifelse(sig_df$p < 5e-2, "*", "ns"))
+)
+
+y_max_data <- max(df_long$value, na.rm = TRUE)
+y_min_data <- min(df_long$value, na.rm = TRUE)
+
+step_height <- max(0.06, 0.08 * (y_max_data - y_min_data))
+top_pad <- max(0.12, 0.20 * (y_max_data - y_min_data))
+
+sig_df <- sig_df %>%
+  filter(!is.na(p), p < 0.05)
+
+sig_df$y.position <- y_max_data + 0.2 + seq_len(nrow(sig_df)) * (step_height * 2)
+y_upper <- if (nrow(sig_df) > 0) {
+  max(sig_df$y.position) + top_pad
+} else {
+  y_max_data + top_pad
+}
+
+jsd <- ggplot(df_long, aes(x = group, y = value, fill = group)) +
+  geom_violin(trim = FALSE, alpha = 0.7) +
+  geom_boxplot(width = 0.1, fill = "white", outlier.shape = NA) +
+  geom_jitter(width = 0.15, size = 0.2, alpha = 0.6) +
+  scale_fill_manual(values = c(
+  grDevices::adjustcolor("firebrick", red.f = 0.7, green.f = 0.7, blue.f = 0.7),
+  grDevices::adjustcolor("steelblue", red.f = 0.7, green.f = 0.7, blue.f = 0.7),
+  grDevices::adjustcolor("darkgreen", red.f = 0.7, green.f = 0.7, blue.f = 0.7),
+  grDevices::adjustcolor("pink", red.f = 0.7, green.f = 0.7, blue.f = 0.7)
+)) +  
+  # scale_fill_manual(values = c("#f13c77", "#c9def4", "#93CD69", "#e28743")) +
+  scale_x_discrete(labels = c(
+    "trnL vs Morph" = expression(italic("trnL") * " vs Morph"),
+    "ITS2 vs Morph" = "ITS2 vs Morph",
+    "trnL and ITS2 vs Morph" = expression(italic("trnL") * " + ITS2 vs Morph"),
+    "trnL vs ITS2" = expression(italic("trnL") * " vs ITS2")
+  )) +
+  scale_y_continuous(breaks = seq(0, 1, 0.25)) +
+  labs(x = "", y = "Jensen-Shannon Divergence", title = "") +
+  theme_minimal(base_family = "Helvetica", base_size = 18) +
+  theme(
+    plot.title = element_text(face = "bold", size = 20, hjust = 0.5),
+    axis.title = element_text(size = 18),
+    axis.text  = element_text(size = 16),
+    legend.position = "none",
+    plot.margin = margin(10, 10, 10, 10)
+  ) +
+  coord_cartesian(ylim = c(-0.10, y_upper), clip = "off")
+
+if (nrow(sig_df) > 0) {
+  jsd <- jsd +
+    geom_bracket(
+      data = sig_df,
+      aes(xmin = group1, xmax = group2, y.position = y.position, label = label),
+      inherit.aes = FALSE,
+      tip.length = 0.01,
+      size = 1.1,
+      label.size = 6,
+      fontface = "bold"
+    )
+}
+
+jsd <- jsd + labs(y = "Jensen–Shannon divergence (bits)",
+                  subtitle = sprintf("%d shared soil samples", nrow(JSD_table)))
+jsd
+
+
+
+ggsave(
+  "/Users/PhD_Process/The_Last_Process/The_Last_Writing/GitHub/Soil_Sample_Analysis/jsd_morph_vs_metabarcoding_relative_abundance_4e-04.pdf",
+  plot = jsd,
+  width = 10,
+  height = 8,
+  device = "pdf"
+)
+
+
+print(paste("trnL and morphology median JSD:", round(median(JSD_table$JSD_trnl, na.rm = TRUE), 2)))
+print(paste("ITS2 and morphology median JSD:", round(median(JSD_table$JSD_its2, na.rm = TRUE), 2)))
+print(paste("trnL+ITS2 and morphology median JSD:", round(median(JSD_table$JSD_trnl_its2_combined, na.rm = TRUE), 2)))
+
+```
+
+# Geographic distance decay
+
+```{r distance-decay-setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE)
+knitr::opts_knit$set(rstudio.notebook.execute = FALSE)
+knitr::opts_chunk$set(
+  warning = FALSE,   # Hides warning messages
+  message = FALSE,   # Hides package startup notes and library messages
+  verbose = FALSE    # Reduces overall output verbosity
+)
+```
+
+
+## Prepare relative-abundance tables and coordinates
+
+This section reloads the original inputs and selects samples shared by the four methods.
+
+```{R}
+
+library(arrow)
+library(dplyr)
+library(tidyr)
+library(tibble)
+library(ggplot2)
+library(onewaytests)
+library(patchwork)
+library(coin)
+
+
+set.seed(1881)
+low_count_value <- 1e-6
+
+# --- Load and clean data
+its2_RA <- read_feather("/Users/PhD_Process/The_Last_Process/The_Last_Writing/GitHub/Process_Raw_Reads/Sample_Reads/Samples_its2_family_4e-04.feather")
+trnl_RA <- read_feather("/Users/PhD_Process/The_Last_Process/The_Last_Writing/GitHub/Process_Raw_Reads/Sample_Reads/Samples_trnl_family_4e-04.feather")
+morph_RA <- read.csv("/Users/PhD_Process/The_Last_Process/Chris_Data/Chris_Count_Data_Family_RA.csv", check.names = FALSE)
+trnl_its2_RA <- read_feather ("/Users/PhD_Process/The_Last_Process/The_Last_Writing/GitHub/Process_Raw_Reads/Sample_Reads/Samples_trnl_its2_family_4e-04.feather")
+
+its2_RA <- its2_RA %>% column_to_rownames("Sample")
+trnl_RA <- trnl_RA %>% column_to_rownames("Sample")
+trnl_its2_RA <- trnl_its2_RA %>% column_to_rownames("Sample")
+
+colnames(morph_RA)[1] <- "Sample"
+morph_RA <- morph_RA %>% column_to_rownames("Sample")
+
+
+its2_RA[is.na(its2_RA)] <- 0
+trnl_RA[is.na(trnl_RA)] <- 0
+
+rownames(its2_RA) <- gsub("DNAPool[1-6]_", "", rownames(its2_RA))
+rownames(trnl_RA) <- gsub("DNAPool[1-6]_", "", rownames(trnl_RA))
+rownames(its2_RA) <- gsub("-", "", rownames(its2_RA))
+rownames(trnl_RA) <- gsub("-", "", rownames(trnl_RA))
+rownames(its2_RA) <- gsub("_", "", rownames(its2_RA))
+rownames(trnl_RA) <- gsub("_", "", rownames(trnl_RA))
+
+# remove samples in trnl_RA
+trnl_cross_contam <- c("Sample8", "Sample13")
+low_rc <- c("Sample3", "Sample30", "Sample56", "Sample58", 
+            "Sample160", "Sample175", "Sample186", "Sample193")
+
+
+trnl_RA <- trnl_RA[!rownames(trnl_RA) %in% c(trnl_cross_contam, low_rc), ]
+its2_RA <- its2_RA[!rownames(its2_RA) %in% c(low_rc), ]
+
+# Remove Lyco and Unclassified
+its2_RA <- its2_RA[, !colnames(its2_RA) %in% c("Lycopodiaceae", "Unclassified")] # No Unclassified
+trnl_RA <- trnl_RA[, !colnames(trnl_RA) %in% c("Lycopodiaceae", "Unclassified")] # No Unclassified
+trnl_its2_RA <- trnl_its2_RA[, !colnames(trnl_its2_RA) %in% c("Lycopodiaceae", "Unclassified")] # No Unclassified
+morph_RA <- morph_RA[, !colnames(morph_RA) %in% c("Lycopodiaceae", "Unclassified")] # No Unclassified
+
+tax_patterns <- c("_k$", "_p$", "_c$", "_o$", "_f$", "_g$")
+remove_taxonomic_suffix_columns <- function(input_dataframe) {
+  taxonomic_suffix_patterns <- c("_k$", "_p$", "_c$", "_o$", "_f$", "_g$")
+  input_dataframe[, !grepl(paste(taxonomic_suffix_patterns, collapse = "|"), colnames(input_dataframe))]
+}
+
+trnl_RA <- remove_taxonomic_suffix_columns (trnl_RA)
+its2_RA <- remove_taxonomic_suffix_columns (its2_RA)
+morph_RA <- remove_taxonomic_suffix_columns (morph_RA)
+trnl_its2_RA <- remove_taxonomic_suffix_columns (trnl_its2_RA)
+
+# Sequentially remove cols if colsum=0, remove rows if rowsum=0
+filter_zero_rows_cols <- function(df_input) {
+  df_step1 <- df_input[, colSums(df_input) > 0, drop = FALSE]
+  df_step2 <- df_step1[rowSums(df_step1) > 0, , drop = FALSE]
+  df_step2
+}
+
+its2_RA  <- filter_zero_rows_cols(its2_RA)
+trnl_RA  <- filter_zero_rows_cols(trnl_RA)
+morph_RA <- filter_zero_rows_cols(morph_RA)
+trnl_its2_RA <- filter_zero_rows_cols(trnl_its2_RA)
+
+# Soil metadata
+soil_info <- read.csv("/Users/PhD_Process/The_Last_Process/The_Last_Writing/ALL_Sample_Soil_Features_cleaned_distance_prec_temp_KG_raw_rc_and_nonchim_Aug26.csv")
+rownames(soil_info) <- soil_info$Sample_Name
+soil_info$Sample_Name <- NULL
+
+
+```
+
+## Fit exponential decay for all four methods
+
+Fit an exponential curve with an asymptote to Bray–Curtis and Jaccard similarities as a function of geographic separation in kilometers.
+
+
+```{R}
+
+# nls.control(maxiter = 1000, tol = 1e-12, minFactor = 1/2048)
+
+# Common samples (rows)
+common_rows <- Reduce(intersect, list(rownames(trnl_RA), rownames(its2_RA), rownames(morph_RA), rownames(trnl_its2_RA)))
+trnl_c_RA <- trnl_RA[rownames(trnl_RA) %in% common_rows, , drop = FALSE]
+its2_c_RA <- its2_RA[rownames(its2_RA) %in% common_rows, , drop = FALSE]
+morph_c_RA <- morph_RA[rownames(morph_RA) %in% common_rows, , drop = FALSE]
+trnl_its2_c_RA <- trnl_its2_RA[rownames(trnl_its2_RA) %in% common_rows, , drop = FALSE]
+
+trnl_c_RA  <- filter_zero_rows_cols(trnl_c_RA)
+its2_c_RA  <- filter_zero_rows_cols(its2_c_RA)
+morph_c_RA <- filter_zero_rows_cols(morph_c_RA)
+trnl_its2_c_RA <- filter_zero_rows_cols(trnl_its2_c_RA)
+
+
+library(adespatial)
+library(vegan)
+library(geosphere)
+library(ggplot2)
+
+input_list <- list(
+  morph_c_RA = morph_c_RA,
+  trnl_c_RA = trnl_c_RA,
+  its2_c_RA = its2_c_RA,
+  trnl_its2_c_RA = trnl_its2_c_RA
+)
+
+distance_metrics_list <- list()
+distance_vs_km_list <- list()
+
+for (input_name in names(input_list)) {
+  current_input <- input_list[[input_name]]
+  
+  # BrayCurtis dissimilarity matrix
+  bc_matrix_unique <- as.matrix(vegdist(current_input, method = "bray"))
+  
+  # Jaccard
+  # Use binary = TRUE to ensure Jaccard is calculated on presence/absence
+  jaccard_dissimilarity <- as.matrix(vegdist(current_input, method = "jaccard", binary = TRUE))
+  
+  # Baselga Jaccard replacement
+  beta_comp_unique <- beta.div.comp(current_input, coef = "BJ", quant = FALSE)
+  replacement_matrix_unique <- as.matrix(beta_comp_unique$repl)
+
+  diag(bc_matrix_unique) <- NA
+  diag(jaccard_dissimilarity) <- NA
+  diag(replacement_matrix_unique) <- NA
+
+  # Coordinates extraction
+  sample_names_unique <- rownames(current_input)
+  latitudes_unique  <- soil_info[sample_names_unique, "Latitude"]
+  longitudes_unique <- soil_info[sample_names_unique, "Longitude"]
+  coords_unique <- cbind(longitudes_unique, latitudes_unique)
+  
+  distance_matrix_m_unique <- distm(coords_unique, fun = distHaversine)
+  distance_matrix_km_unique <- distance_matrix_m_unique / 1000
+  distance_matrix_km_unique <- (distance_matrix_km_unique)
+  rownames(distance_matrix_km_unique) <- sample_names_unique
+  colnames(distance_matrix_km_unique) <- sample_names_unique
+  diag(distance_matrix_km_unique) <- NA
+  
+  n_unique <- nrow(distance_matrix_km_unique)
+  pairs_unique <- which(upper.tri(distance_matrix_km_unique), arr.ind = TRUE)
+  
+  distance_vs_km_unique <- data.frame(
+    Sample1 = rownames(distance_matrix_km_unique)[pairs_unique[, 1]],
+    Sample2 = colnames(distance_matrix_km_unique)[pairs_unique[, 2]],
+    Distance_km = distance_matrix_km_unique[pairs_unique],
+    BrayCurtis = bc_matrix_unique[pairs_unique],
+    Jaccard = jaccard_dissimilarity[pairs_unique],
+    Replacement = replacement_matrix_unique[pairs_unique]
+  )
+  
+  distance_metrics_list[[input_name]] <- list(
+    bc_matrix = bc_matrix_unique,
+    jaccard_matrix = jaccard_dissimilarity,
+    replacement_matrix = replacement_matrix_unique,
+    distance_matrix_km = distance_matrix_km_unique
+  )
+  distance_vs_km_list[[input_name]] <- distance_vs_km_unique
+}
+
+trnl_dist_vs_km <- distance_vs_km_list$trnl_c_RA
+its2_dist_vs_km <- distance_vs_km_list$its2_c_RA
+morph_dist_vs_km <- distance_vs_km_list$morph_c_RA
+trnl_its2_dist_vs_km <- distance_vs_km_list$trnl_its2_c_RA
+
+
+#############################################
+#############################################
+library(ggplot2)
+library(patchwork)
+
+# Fit exponential decay with asymptote
+all_dfs <- list(
+  trnl = trnl_dist_vs_km,
+  its2 = its2_dist_vs_km,
+  morph = morph_dist_vs_km,
+  trnl_its2 = trnl_its2_dist_vs_km
+)
+
+all_dfs$Morph <- all_dfs$morph
+all_dfs$morph <- NULL
+
+use_similarity <- TRUE
+
+r_vals <- setNames(numeric(length(all_dfs)), names(all_dfs))
+plot_list <- list()
+
+Distances <- c("BrayCurtis", "Jaccard")
+
+label_map <- c(
+  trnl = expression(italic(trnL)),
+  its2 = "ITS2",
+  trnl_its2 = expression(italic(trnL)~"+ ITS2"),
+  Morph = "Morph"
+)
+
+r_values_all <- list()
+ # Fit exponential decay with asymptote
+all_dfs <- list(
+  trnl = trnl_dist_vs_km,
+  its2 = its2_dist_vs_km,
+  morph = morph_dist_vs_km,
+  trnl_its2 = trnl_its2_dist_vs_km
+)
+
+all_dfs$Morph <- all_dfs$morph
+all_dfs$morph <- NULL
+
+use_similarity <- TRUE
+
+r_vals <- setNames(numeric(length(all_dfs)), names(all_dfs))
+plot_list <- list()
+
+
+all_plots <- lapply(Distances, function(Distance) {
+  
+  plot_list <- list()
+  r_vals <- numeric()
+  first_nm <- names(all_dfs)[1]
+  
+  for (nm in names(all_dfs)) {
+    
+    df <- all_dfs[[nm]]
+    df <- df[!is.na(df[[Distance]]) & !is.na(df$Distance_km), ]
+    
+    df$Similarity <- 1 - df[[Distance]]
+
+    low_dist_threshold <- quantile(df$Distance_km, (1-0.99))
+    near_zero_mean     <- mean(df$Similarity[df$Distance_km < low_dist_threshold], na.rm = TRUE)
+    asymptote_estimate <- mean(df$Similarity[df$Distance_km > quantile(df$Distance_km, 0.99)], na.rm = TRUE)
+    a_start            <- near_zero_mean - asymptote_estimate
+    r_val <- NA # weird
+    cat("near_zero_mean", near_zero_mean, "\n")
+    cat("asymptote_estimate", asymptote_estimate, "\n")
+    cat("a_start", a_start, "\n")
+    
+    tryCatch({
+      nls_fit <- nls(
+        Similarity ~ a * exp(-r * Distance_km) + c,
+        data = df,
+        start = list(a = a_start, r = (1-0.999), c = asymptote_estimate),
+        control = nls.control(maxiter = 100, warnOnly = TRUE)
+      )
+      r_val <- coef(nls_fit)["r"]
+      df$fit <- predict(nls_fit)
+    }, error = function(e) {
+      r_val <- NA
+      df$fit <- NA
+    })
+    
+    r_vals[nm] <- r_val
+    
+    plot_list[[nm]] <- ggplot(df, aes(x = Distance_km, y = Similarity)) +
+      geom_point(size = 1, alpha = 0.05) +
+      geom_line(aes(y = fit), color = "red", linewidth = 1) +
+      labs(
+        title = switch(
+          nm,
+          trnl = expression(italic("trnL")),
+          its2 = "ITS2",
+          trnl_its2 = expression(paste(italic("trnL"), " + ITS2")),
+          Morph = "Morph"
+        ),
+        x = NULL,
+        y = if (nm == first_nm) paste0("Similarity (1 - ", ifelse(Distance == "BrayCurtis", "Bray-Curtis", Distance), ")") else NULL
+      ) +
+      annotate(
+        "text",
+        x = max(df$Distance_km, na.rm = TRUE) * 0.7,
+        y = 1.1,
+        label = paste0("r = ", ifelse(is.na(r_val), "NA", signif(r_val, 3))),
+        size = 6.5,
+        color = "red",
+        hjust = 1
+      ) +
+      theme_classic(base_size = 20) +
+      theme(
+        plot.title   = element_text(hjust = 0.5),
+        axis.text.y  = if (nm == first_nm) element_text(size = 20) else element_blank(),
+        axis.ticks.y = if (nm == first_nm) element_line() else element_blank(),
+        axis.title.y = if (nm == first_nm) element_text(size = 20) else element_blank()
+      )
+  }
+  
+  r_values_all[[Distance]] <<- r_vals
+  
+  wrap_plots(plot_list, nrow = 1) +
+    plot_annotation(
+      title = NULL,
+      caption = "Distance (km)"
+    ) &
+    theme(
+      plot.caption = element_text(size = 20, hjust = 0.5),
+      axis.title.x = element_blank(),
+      # axis.text.y  = element_text(size = 20),
+      # axis.title.y = element_text(size = 20)
+
+    )
+})
+
+
+
+bray_plot    <- all_plots[[1]]
+jaccard_plot <- all_plots[[2]]
+
+bray_plot
+jaccard_plot
+
+
+ggsave(
+  "/Users/PhD_Process/The_Last_Process/The_Last_Writing/GitHub/Soil_Sample_Analysis/expo_decay_family_4e-04_bray.pdf",
+  plot = bray_plot,
+  width = 16,
+  height = 8,
+  device = "pdf"
+)
+
+ggsave(
+  "/Users/PhD_Process/The_Last_Process/The_Last_Writing/GitHub/Soil_Sample_Analysis/expo_decay_family_4e-04_jaccard.pdf",
+  plot = jaccard_plot,
+  width = 16,
+  height = 8,
+  device = "pdf"
+)
+
+for (Distance in names(r_values_all)) {
+  r_vec <- r_values_all[[Distance]]
+  print(paste0("Distance decay r (", Distance, "):"))
+  print(paste("  morph =", signif(r_vec["Morph"], 3)))
+  print(paste("  trnL =", signif(r_vec["trnl"], 3)))
+  print(paste("  ITS2 =", signif(r_vec["its2"], 3)))
+  print(paste("  trnL + ITS2 =", signif(r_vec["trnl_its2"], 3)))
+}
+```

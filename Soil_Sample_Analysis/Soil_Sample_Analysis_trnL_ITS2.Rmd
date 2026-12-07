@@ -1,0 +1,1262 @@
+---
+title: "Soil sample analysis of trnL and ITS2"
+author: "Ozge SheRA Kuddar"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE)
+knitr::opts_knit$set(rstudio.notebook.execute = FALSE)
+knitr::opts_chunk$set(
+  message = FALSE,
+  warning = FALSE,
+  error = FALSE
+)
+```
+
+# Inputs and sample selection
+
+This notebook compares family-level detections from trnL and ITS2. It also
+includes the combined trnL + ITS2 profile in the geographic distance analysis.
+
+The inputs are the three family-level Feather tables produced at the
+`4e-04` relative-abundance threshold, the soil metadata CSV, and
+`common_175_samples.txt`. The sample list is applied before the subsequent
+taxon filters and sample matching. The taxonomy visualization also references
+`kappa_family_4e-04_interpretation.csv` and
+`Obitools_trnl_CH_Final_April_2025.csv`.
+
+The read and export calls use the original machine-specific paths. If the files
+move, update those paths to point to the same inputs and intended output folder.
+
+```{R}
+
+library(arrow)
+library(dplyr)
+library(tidyr)
+library(tibble)
+library(ggplot2)
+library(onewaytests)
+library(patchwork)
+library(coin)
+
+
+set.seed(1881)
+low_count_value <- 1e-6
+
+# --- Load and clean data
+its2_RA <- read_feather("/Users/PhD_Process/The_Last_Process/The_Last_Writing/GitHub/Process_Raw_Reads/Sample_Reads/Samples_its2_family_4e-04.feather")
+trnl_RA <- read_feather("/Users/PhD_Process/The_Last_Process/The_Last_Writing/GitHub/Process_Raw_Reads/Sample_Reads/Samples_trnl_family_4e-04.feather")
+trnl_its2_RA <- read_feather ("/Users/PhD_Process/The_Last_Process/The_Last_Writing/GitHub/Process_Raw_Reads/Sample_Reads/Samples_trnl_its2_family_4e-04.feather")
+
+its2_RA <- its2_RA %>% column_to_rownames("Sample")
+trnl_RA <- trnl_RA %>% column_to_rownames("Sample")
+trnl_its2_RA <- trnl_its2_RA %>% column_to_rownames("Sample")
+
+its2_RA[is.na(its2_RA)] <- 0
+trnl_RA[is.na(trnl_RA)] <- 0
+
+rownames(its2_RA) <- gsub("DNAPool[1-6]_", "", rownames(its2_RA))
+rownames(trnl_RA) <- gsub("DNAPool[1-6]_", "", rownames(trnl_RA))
+
+rownames(its2_RA) <- gsub("-", "", rownames(its2_RA))
+rownames(trnl_RA) <- gsub("-", "", rownames(trnl_RA))
+
+rownames(its2_RA) <- gsub("_", "", rownames(its2_RA))
+rownames(trnl_RA) <- gsub("_", "", rownames(trnl_RA))
+
+
+keep_samples <- scan(
+  "/Users/PhD_Process/The_Last_Process/The_Last_Writing/GitHub/Soil_Sample_Analysis/common_175_samples.txt",
+  what = character(),
+  quiet = TRUE
+)
+
+trnl_RA <- trnl_RA[rownames(trnl_RA) %in% keep_samples, ]
+its2_RA <- its2_RA[rownames(its2_RA) %in% keep_samples, ]
+trnl_its2_RA <- trnl_its2_RA[rownames(trnl_its2_RA) %in% keep_samples, ]
+
+# the r values are slightly different with the addition of lyco ! double weird
+
+its2_RA <- its2_RA[, !colnames(its2_RA) %in% c("Lycopodiaceae", "Unclassified")] # No Unclassified
+trnl_RA <- trnl_RA[, !colnames(trnl_RA) %in% c("Lycopodiaceae", "Unclassified")] # No Unclassified
+trnl_its2_RA <- trnl_its2_RA[, !colnames(trnl_its2_RA) %in% c("Lycopodiaceae", "Unclassified")] # No Unclassified
+
+# Sequentially remove cols if colsum=0, remove rows if rowsum=0
+filter_zero_rows_cols <- function(df_input) {
+  df_step1 <- df_input[, colSums(df_input) > 0, drop = FALSE]
+  df_step2 <- df_step1[rowSums(df_step1) > 0, , drop = FALSE]
+  df_step2
+}
+
+its2_RA  <- filter_zero_rows_cols(its2_RA)
+trnl_RA  <- filter_zero_rows_cols(trnl_RA)
+trnl_its2_RA  <- filter_zero_rows_cols(trnl_its2_RA)
+
+
+cat("original ITS2 - Samples:", sum(rowSums(its2_RA) > low_count_value), "Taxa:", sum(colSums(its2_RA) > low_count_value), "\n")
+cat("original trnL - Samples:", sum(rowSums(trnl_RA) > low_count_value), "Taxa:", sum(colSums(trnl_RA) > low_count_value), "\n")
+cat("original combined trnL and ITS2 - Samples:", sum(rowSums(trnl_its2_RA) > low_count_value), "Taxa:", sum(colSums(trnl_its2_RA) > low_count_value), "\n")
+
+# Soil metadata
+soil_info <- read.csv("/Users/PhD_Process/The_Last_Process/The_Last_Writing/ALL_Sample_Soil_Features_cleaned_distance_prec_temp_KG_raw_rc_and_nonchim_Aug26.csv")
+rownames(soil_info) <- soil_info$Sample_Name
+soil_info$Sample_Name <- NULL
+
+
+
+# Remove any unclassified columns (orders/class/Family/Genus...)
+trnl_RA      <- trnl_RA[,      !grepl("_(o|c|k|f|g|p)$", colnames(trnl_RA)),           drop = FALSE]
+its2_RA      <- its2_RA[,      !grepl("_(o|c|k|f|g|p)$", colnames(its2_RA)),           drop = FALSE]
+trnl_its2_RA      <- trnl_its2_RA[,      !grepl("_(o|c|k|f|g|p)$", colnames(trnl_its2_RA)),           drop = FALSE]
+
+
+# Sequentially remove cols if colsum=0, remove rows if rowsum=0
+filter_zero_rows_cols <- function(df_input) {
+  df_step1 <- df_input[, colSums(df_input) > 1e-6, drop = FALSE]
+  df_step2 <- df_step1[rowSums(df_step1) > 1e-6, , drop = FALSE]
+  df_step2
+}
+
+its2_RA  <- filter_zero_rows_cols(its2_RA)
+trnl_RA  <- filter_zero_rows_cols(trnl_RA)
+trnl_its2_RA  <- filter_zero_rows_cols(trnl_its2_RA)
+
+common_samples <- Reduce(intersect,
+                         list(rownames(trnl_RA),
+                              rownames(its2_RA)))
+length(common_samples)
+
+
+cat("original trnL - Samples:", sum(rowSums(trnl_RA) > low_count_value), "Families:", sum(colSums(trnl_RA) > low_count_value), "\n")
+cat("original ITS2 - Samples:", sum(rowSums(its2_RA) > low_count_value), "Families:", sum(colSums(its2_RA) > low_count_value), "\n")
+cat("original trnL and ITS2 - Samples:", sum(rowSums(trnl_its2_RA) > low_count_value), "Families:", sum(colSums(trnl_its2_RA) > low_count_value), "\n")
+
+
+
+```
+
+# Match samples across marker tables
+
+```{R}
+
+# Common samples (rows)
+common_rows <- Reduce(intersect, list(rownames(trnl_RA), rownames(its2_RA), rownames(trnl_its2_RA), rownames(trnl_its2_RA)))
+trnl_c_RA <- trnl_RA[rownames(trnl_RA) %in% common_rows, , drop = FALSE]
+its2_c_RA <- its2_RA[rownames(its2_RA) %in% common_rows, , drop = FALSE]
+trnl_its2_c_RA <- trnl_its2_RA[rownames(trnl_its2_RA) %in% common_rows, , drop = FALSE]
+
+trnl_c_RA  <- filter_zero_rows_cols(trnl_c_RA)
+its2_c_RA  <- filter_zero_rows_cols(its2_c_RA)
+trnl_its2_c_RA <- filter_zero_rows_cols(trnl_its2_c_RA)
+
+
+# Sanity check
+# Check row (sample) names
+samples_match <- identical(rownames(trnl_c_RA), rownames(its2_c_RA)) 
+
+# Check column (family) names
+families_match <- identical(colnames(trnl_c_RA), colnames(its2_c_RA))
+
+# Print results
+if (samples_match && families_match) {
+  cat("All sample and family names are identical and in the same order.\n")
+} else {
+  if (!samples_match) cat("Sample names or their order do not match.\n")
+  if (!families_match) cat("Family names or their order do not match.\n")
+}
+
+# Binarize common samples
+trnl_c_binary <- as.data.frame((trnl_c_RA > low_count_value) * 1, check.names = FALSE)
+its2_c_binary <- as.data.frame((its2_c_RA > low_count_value) * 1, check.names = FALSE)
+trnl_its2_c_binary <- as.data.frame((trnl_its2_c_RA > low_count_value) * 1, check.names = FALSE)
+
+
+cat("original trnL - Samples:", sum(rowSums(trnl_c_RA) > low_count_value), "Families:", sum(colSums(trnl_c_RA) > low_count_value), "\n")
+cat("original ITS2 - Samples:", sum(rowSums(its2_c_RA) > low_count_value), "Families:", sum(colSums(its2_c_RA) > low_count_value), "\n")
+cat("original trnL and ITS2 - Samples:", sum(rowSums(trnl_its2_c_RA) > low_count_value), "Families:", sum(colSums(trnl_its2_c_RA) > low_count_value), "\n")
+
+print(length(intersect(colnames(trnl_c_RA), colnames(its2_c_RA))))
+
+```
+
+# Align family columns across methods
+
+The relative-abundance and presence/absence tables are aligned by sample and family, with zeros filling missing entries.
+
+```{R}
+
+#######################################
+
+trnl_c_RA_padding <- as.data.frame(trnl_c_RA)
+its2_c_RA_padding <- as.data.frame(its2_c_RA)
+trnl_its2_c_RA_padding <- as.data.frame(trnl_its2_c_RA)
+
+# Make the dfs have same Sample/Feature dimensions (PAD with 0) and KEEP as data.frames
+library(data.table)
+R <- Reduce(union, lapply(list(trnl_c_RA_padding, its2_c_RA_padding, trnl_its2_c_RA_padding), rownames))
+C <- Reduce(union, lapply(list(trnl_c_RA_padding, its2_c_RA_padding, trnl_its2_c_RA_padding), colnames))
+pad <- \(x){d <- as.data.frame(matrix(0, length(R), length(C), dimnames = list(R, C)), check.names = FALSE); d[rownames(x), colnames(x)] <- x; d}
+trnl_c_RA_padding <- pad(trnl_c_RA_padding)
+its2_c_RA_padding <- pad(its2_c_RA_padding)
+trnl_its2_c_RA_padding <- pad(trnl_its2_c_RA_padding)
+
+
+# Sanity check
+# Check row (sample) names
+samples_match <- identical(rownames(trnl_c_RA_padding), rownames(its2_c_RA_padding)) 
+
+# Check column (family) names
+families_match <- identical(colnames(trnl_c_RA_padding), colnames(its2_c_RA_padding))
+
+# Print results
+if (samples_match && families_match) {
+  cat("All sample and family names are identical and in the same order.\n")
+} else {
+  if (!samples_match) cat("Sample names or their order do not match.\n")
+  if (!families_match) cat("Family names or their order do not match.\n")
+}
+#######################################
+
+#######################################
+# Binarize common samples
+trnl_c_binary_padding <- as.data.frame((trnl_c_RA > low_count_value) * 1, check.names = FALSE)
+its2_c_binary_padding <- as.data.frame((its2_c_RA > low_count_value) * 1, check.names = FALSE)
+trnl_its2_c_binary_padding <- as.data.frame((trnl_its2_c_RA > low_count_value) * 1, check.names = FALSE)
+
+# Make the dfs have same Sample/Feature dimensions (PAD with 0) and KEEP as data.frames
+library(data.table)
+R <- Reduce(union, lapply(list(trnl_c_binary_padding, its2_c_binary_padding, trnl_its2_c_binary_padding), rownames))
+C <- Reduce(union, lapply(list(trnl_c_binary_padding, its2_c_binary_padding, trnl_its2_c_binary_padding), colnames))
+pad <- \(x){d <- as.data.frame(matrix(0, length(R), length(C), dimnames = list(R, C)), check.names = FALSE); d[rownames(x), colnames(x)] <- x; d}
+trnl_c_binary_padding <- pad(trnl_c_binary_padding)
+its2_c_binary_padding <- pad(its2_c_binary_padding)
+trnl_its2_c_binary_padding <- pad(trnl_its2_c_binary_padding)
+
+
+# Sanity check
+# Check row (sample) names
+samples_match <- identical(rownames(trnl_c_binary_padding), rownames(its2_c_binary_padding)) 
+
+# Check column (family) names
+families_match <- identical(colnames(trnl_c_binary_padding), colnames(its2_c_binary_padding))
+
+# Print results
+if (samples_match && families_match) {
+  cat("All sample and family names are identical and in the same order.\n")
+} else {
+  if (!samples_match) cat("Sample names or their order do not match.\n")
+  if (!families_match) cat("Family names or their order do not match.\n")
+}
+#######################################
+```
+
+# Observed and expected co-detection
+
+
+```{R}
+
+
+library("ggrepel")
+compare_pairwise_agreement <- function(df1, df2, df_agreement, name_prefix, n_perm = 9999) {
+  common_samples  <- intersect(rownames(df1), rownames(df2))
+  # common_families <- intersect(colnames(df1), colnames(df2)) #all families bc of the same dimensionality
+  common_families <- intersect(
+    colnames(df1)[colSums(df1) > 0],
+    colnames(df2)[colSums(df2) > 0]
+  ) # common families
+  assign(paste0("c_s_", name_prefix), length(common_samples), envir = .GlobalEnv)
+  assign(paste0("c_f_", name_prefix), length(common_families), envir = .GlobalEnv)
+  
+  df1 <- df1[common_samples, common_families, drop = FALSE]
+  df2 <- df2[common_samples, common_families, drop = FALSE]
+  df2 <- df2[, colnames(df1), drop = FALSE]
+  
+  total_samples <- length(rownames(trnl_c_binary_padding))
+  
+  observed_raw <- colSums(df1 * df2)
+  expected_raw <- (colSums(df1) * colSums(df2)) / nrow(df1)
+  
+  observed <- observed_raw / total_samples * 100
+  expected <- expected_raw / total_samples * 100
+  
+  perm_matrix_raw <- replicate(n_perm, {
+    shuffled <- df2[sample(seq_len(nrow(df2))), , drop = FALSE]
+    colSums(df1 * shuffled)
+  })
+  if (nrow(perm_matrix_raw) != length(observed_raw)) perm_matrix_raw <- t(perm_matrix_raw)
+  perm_matrix <- perm_matrix_raw / total_samples * 100
+  
+  p_values <- (rowSums(perm_matrix >= observed) + 1) / (n_perm + 1)
+  q_values <- p.adjust(p_values, method = "holm")
+  
+  data.frame(
+    Family   = common_families,
+    Expected = expected,
+    Observed = observed,
+    Pvalue   = p_values,
+    Qvalue = q_values
+  )
+}
+
+agreement_trnl_its2 <- compare_pairwise_agreement(trnl_c_binary_padding, its2_c_binary_padding, data.frame(), "trnl_its2")
+
+plot_expected_vs_observed <- function(df, title_text, pair_id, range_max = 100) {
+  cutoff_name <- paste0("c_s_", pair_id)
+  cutoff_value <- if (exists(cutoff_name, envir = .GlobalEnv)) get(cutoff_name, envir = .GlobalEnv) else 10
+  cutoff_percent <- 10
+  
+  df$Significant <- ifelse(df$Qvalue < 0.05, "p < 0.05", "ns")
+  
+  ggplot(df, aes(x = Expected, y = Observed)) +
+    geom_point(aes(color = Significant), size = 2, alpha = 0.9) +
+    geom_text_repel(
+      aes(label = ifelse(Observed >= cutoff_percent & Observed > Expected, Family, "")),
+      size = 5, color = "black", max.overlaps = 50, box.padding = 0.4
+    ) +
+    geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "red") +
+    geom_hline(yintercept = cutoff_percent, linetype = "dashed", color = "lightblue", linewidth = 0.8) +
+    ggplot2::annotate("text",
+                      x = range_max * 0.95,
+                      y = cutoff_percent + 2,
+                      label = "10% cutoff",
+                      color = "lightblue4",
+                      hjust = 1,
+                      vjust = 0,
+                      size = 6
+    ) +
+    scale_color_manual(values = c("p < 0.05" = "#D55E00", "ns" = "#2E86AB")) +
+    scale_x_continuous(name = "Expected (%)", limits = c(0, range_max), breaks = seq(0, range_max, 20)) +
+    scale_y_continuous(name = "Observed (%)", limits = c(0, range_max), breaks = seq(0, range_max, 20)) +
+    coord_cartesian(ylim = c(0, 100)) +
+    ggtitle(title_text) +
+    theme_bw(base_size = 20) +
+    theme(
+      plot.title = element_text(face = "bold", hjust = 0.5, size = 20),
+      axis.title = element_text(face = "bold"),
+      axis.text  = element_text(size = 20, color = "black"),
+      legend.title = element_blank(),
+      legend.position = "top",
+      panel.grid.major = element_line(color = "gray85"),
+      panel.grid.minor = element_blank()
+    )
+}
+
+
+
+trnl_its2_plot <- plot_expected_vs_observed(
+  agreement_trnl_its2,
+  # bquote("Expected vs Observed - " ~ italic("trnL") ~ " vs ITS2"),
+  bquote(""),
+  "trnl_its2",
+  range_max = 100
+)
+
+trnl_its2_plot
+
+
+ggsave(
+  "/Users/PhD_Process/The_Last_Process/The_Last_Writing/GitHub/Soil_Sample_Analysis/trnl_its2_expected_vs_observed_family_4e-04.pdf",
+  plot = trnl_its2_plot,
+  width = 6,
+  height = 6,
+  device = "pdf"
+)
+
+sum(agreement_trnl_its2$Observed > agreement_trnl_its2$Expected)
+
+
+sum(agreement_trnl_its2$Qvalue < 0.05)
+(sum(agreement_trnl_its2$Qvalue < 0.05) * 100) / nrow(agreement_trnl_its2)
+
+# agreement between trnl-ITS2
+cat("trnL vs ITS2: ", sum(agreement_trnl_its2$Qvalue < 0.05, na.rm = TRUE), " out of ", nrow(agreement_trnl_its2), " (", round(sum(agreement_trnl_its2$Qvalue < 0.05, na.rm = TRUE) * 100 / nrow(agreement_trnl_its2), 2), "%) significant (padj < 0.05)\n", sep = "")
+
+
+```
+
+# Sample-level Jaccard dissimilarity
+
+
+```{R}
+#################################################################
+#################################################################
+
+# Calculate Jaccard Similarity
+
+library(vegan)
+
+jaccard_trnl_its2 <- data.frame(
+  Sample = rownames(trnl_c_binary_padding),
+  jaccard = diag(as.matrix(vegdist(rbind(trnl_c_binary_padding, its2_c_binary_padding), method = "jaccard", binary = TRUE))[
+    1:nrow(trnl_c_binary_padding),
+    (nrow(trnl_c_binary_padding) + 1):(2 * nrow(trnl_c_binary_padding))
+  ])
+)
+
+cat("Jaccard Median (trnL vs ITS2):", median(jaccard_trnl_its2$jaccard, na.rm = TRUE), "\n")
+
+#################################################################
+#################################################################
+
+trnl_its2_sample_family_presence_count <- data.frame(
+  Sample = rownames(trnl_c_binary_padding),
+  Family_Count = rowSums(its2_c_binary_padding)
+)
+
+trnl_its2_sample_family_presence_count$jacc_trnl_its2 <- jaccard_trnl_its2$jaccard[
+  match(trnl_its2_sample_family_presence_count$Sample, jaccard_trnl_its2$Sample)
+]
+
+#################################################################
+#################################################################
+
+# Violin plot with datapoints
+
+library(ggplot2)
+
+plot_trnl_its2 <- ggplot(
+  trnl_its2_sample_family_presence_count,
+  aes(x = jacc_trnl_its2)
+) +
+  geom_histogram(
+    bins = 40,
+    fill = "firebrick",
+    color = "black",
+    alpha = 0.8
+  ) +
+  labs(
+    title = expression(italic("trnL") * " vs ITS2"),
+    x = "Jaccard Similarity",
+    y = "Sample Count"
+  ) +
+  scale_x_continuous(limits = c(0, 1), breaks = seq(0, 1, 0.1)) +
+  theme_minimal(base_size = 14, base_family = "Helvetica") +
+  theme(
+    plot.title = element_text(size = 14),
+    axis.title.x = element_text(size = 14),
+    axis.title.y = element_text(face = "bold", size = 14),
+    axis.text = element_text(size = 14)
+  )
+
+
+ggsave(
+  "/Users/PhD_Process/The_Last_Process/The_Last_Writing/GitHub/Soil_Sample_Analysis/Jaccard_Index_trnl_its2_family_4e-04.pdf",
+  plot = plot_trnl_its2,
+  width = 6,
+  height = 6,
+  device = "pdf"
+)
+
+
+```
+
+# Jensen–Shannon divergence of relative abundances
+
+This calculation starts with aligned relative-abundance tables and normalizes the family profile within each sample.
+
+
+```{R}
+
+#re-normalize the
+trnl_c_jsd <- sweep(trnl_c_RA_padding, 1, ifelse(rowSums(trnl_c_RA_padding) == 0, 1, rowSums(trnl_c_RA_padding)), "/")
+its2_c_jsd <- sweep(its2_c_RA_padding, 1, ifelse(rowSums(its2_c_RA_padding) == 0, 1, rowSums(its2_c_RA_padding)), "/")
+
+
+############################################################
+
+# Sanity check
+# Check row (sample) names
+samples_match <- identical(rownames(trnl_c_jsd), rownames(its2_c_jsd)) 
+
+# Check column (family) names
+families_match <- identical(colnames(trnl_c_jsd), colnames(its2_c_jsd))
+
+# Print results
+if (samples_match && families_match) {
+  cat("All sample and family names are identical and in the same order.\n")
+} else {
+  if (!samples_match) cat("Sample names or their order do not match.\n")
+  if (!families_match) cat("Family names or their order do not match.\n")
+}
+
+
+########################################################
+
+library(philentropy)
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+library(ggpubr)
+
+trnl_matrix <- as.matrix(trnl_c_jsd)
+its2_matrix <- as.matrix(its2_c_jsd)
+
+
+# function to compute divergence row-by-row (sample by sample)
+# I only consider the families if both method classified meaning (>0,>0)
+jsd_per_sample <- function(ref_mat, comp_mat) {
+  sapply(seq_len(nrow(ref_mat)), function(i) {
+    ref <- as.numeric(ref_mat[i, ])
+    comp <- as.numeric(comp_mat[i, ])
+    keep <- (ref > 0 | comp > 0)
+    ref <- ref[keep]
+    comp <- comp[keep]
+    if (length(ref) < 2) return(NA_real_)
+    ref <- ref / sum(ref)
+    comp <- comp / sum(comp)
+    philentropy::JSD(rbind(ref, comp))
+  })
+}
+
+jsd <- jsd_per_sample(trnl_matrix, its2_matrix)
+
+jsd_trnl_its2_df <- data.frame(
+  Sample = rownames(trnl_matrix),
+  jsd_trnl_its2 = as.numeric(jsd)
+)
+
+cat("JSD Median (trnL vs ITS2):", median(jsd_trnl_its2_df$jsd_trnl_its2, na.rm = TRUE), "\n")
+
+library(ggplot2)
+
+plot_jsd_trnl_its2 <- ggplot(jsd_trnl_its2_df, aes(x = jsd_trnl_its2)) +
+  geom_histogram(
+    bins = 20,
+    fill = "firebrick",
+    color = "black",
+    alpha = 0.8
+  ) +
+  labs(
+    title = expression(italic("trnL") * " vs ITS2"),
+    x = "Jensen–Shannon Divergence",
+    y = "Sample Count"
+  ) +
+  scale_x_continuous(limits = c(0, 1), breaks = seq(0, 1, 0.1)) +
+  theme_minimal(base_size = 14, base_family = "Helvetica") +
+  theme(
+    plot.title = element_text(size = 14),
+    axis.title.x = element_text(size = 14),
+    axis.title.y = element_text(face = "bold", size = 14),
+    axis.text = element_text(size = 14)
+  )
+
+
+
+ggsave(
+  "/Users/PhD_Process/The_Last_Process/The_Last_Writing/GitHub/Soil_Sample_Analysis/jsd_trnl_its2_family_4e-04.pdf",
+  plot = plot_jsd_trnl_its2,
+  width = 10,
+  height = 6,
+  device = "pdf"
+)
+
+```
+
+
+# Family-level kappa for trnL and ITS2
+
+
+```{R}
+
+# Calculate kappa values when +1 added to a,b,c,d and understand the delta values (normalized kappa - adjusted kappa) how the delta values changes per family
+
+dolap <- c()
+
+compute_kappa_normalized_with_abcd <- function(df1, df2) {
+  common_samples <- intersect(rownames(df1), rownames(df2))
+  df1 <- df1[common_samples, , drop = FALSE]
+  df2 <- df2[common_samples, , drop = FALSE]
+  df1 <- df1[order(rownames(df1)), , drop = FALSE]
+  df2 <- df2[order(rownames(df2)), , drop = FALSE]
+  
+  # all_families <- union(colnames(df1), colnames(df2))
+  common_families <- intersect(
+    colnames(df1)[colSums(df1) > 0],
+    colnames(df2)[colSums(df2) > 0]
+  )
+  result <- lapply(common_families, function(fam) {
+    x <- if (fam %in% colnames(df1)) df1[[fam]] else rep(0, nrow(df1))
+    y <- if (fam %in% colnames(df2)) df2[[fam]] else rep(0, nrow(df2))
+    
+    tab <- table(factor(x, levels = c(0, 1)), factor(y, levels = c(0, 1)))
+    if (!all(c("0", "1") %in% rownames(tab)) || !all(c("0", "1") %in% colnames(tab))) {
+      tab <- matrix(0, nrow = 2, ncol = 2, dimnames = list(c("0", "1"), c("0", "1")))
+    }
+    
+    a <- tab["1", "1"]
+    b <- tab["1", "0"]
+    c <- tab["0", "1"]
+    d <- tab["0", "0"]
+    total <- a + b + c + d
+    p_o <- (a + d) / total
+    pi1 <- (a + b) / total
+    pi2 <- (c + d) / total
+    pj1 <- (a + c) / total
+    pj2 <- (b + d) / total
+    p_e <- pi1 * pj1 + pi2 * pj2
+    max_agree <- pmin(pi1, pj1) + pmin(pi2, pj2)
+    denom <- max_agree - p_e
+    kappa <- if (denom == 0) NA else round((p_o - p_e) / denom, 3)
+    dolap <<- c(dolap, kappa) #
+    
+    data.frame(Family = as.character(fam), a = a, b = b, c = c, d = d, Kappa = kappa)
+  })
+  
+  do.call(rbind, result)
+}
+
+# Compute comparisons with a,b,c,d values
+kappa_abcd_trnl_its2  <- compute_kappa_normalized_with_abcd(trnl_c_binary_padding, its2_c_binary_padding)
+
+
+# Compute all 3 comparisons
+kappa_trnl_its2 <- kappa_abcd_trnl_its2[, c("Family", "Kappa")]
+
+compute_added_one_kappa_normalized <- function(df1, df2) {
+  common_samples <- intersect(rownames(df1), rownames(df2))
+  df1 <- df1[common_samples, , drop = FALSE]
+  df2 <- df2[common_samples, , drop = FALSE]
+  df1 <- df1[order(rownames(df1)), , drop = FALSE]
+  df2 <- df2[order(rownames(df2)), , drop = FALSE]
+  
+  # all_families <- union(colnames(df1), colnames(df2))
+  common_families <- intersect(
+    colnames(df1)[colSums(df1) > 0],
+    colnames(df2)[colSums(df2) > 0]
+  )
+  result <- lapply(common_families, function(fam) {
+    x <- if (fam %in% colnames(df1)) df1[[fam]] else rep(0, nrow(df1))
+    y <- if (fam %in% colnames(df2)) df2[[fam]] else rep(0, nrow(df2))
+    
+    tab <- table(factor(x, levels = c(0,1)), factor(y, levels = c(0,1)))
+    if (!all(c("0", "1") %in% rownames(tab)) || !all(c("0", "1") %in% colnames(tab))) {
+      tab <- matrix(0, nrow = 2, ncol = 2, dimnames = list(c("0", "1"), c("0", "1")))
+    }
+    
+    a <- tab["1", "1"] + 1
+    b <- tab["1", "0"] + 1
+    c <- tab["0", "1"] + 1
+    d <- tab["0", "0"] + 1
+    
+    total <- a + b + c + d
+    p_o <- (a + d) / total
+    pi1 <- (a + b) / total; pi2 <- (c + d) / total
+    pj1 <- (a + c) / total; pj2 <- (b + d) / total
+    p_e <- pi1 * pj1 + pi2 * pj2
+    max_agree <- pmin(pi1, pj1) + pmin(pi2, pj2)
+    denom <- max_agree - p_e
+    kappa <- if (denom == 0) NA else round((p_o - p_e) / denom, 3)
+    data.frame(Family = as.character(fam), Kappa = kappa)
+  })
+  
+  do.call(rbind, result)
+}
+
+hist(dolap, breaks=100)
+
+
+# Compute all 3 comparisons
+kappa_added_one_trnl_its2   <- compute_added_one_kappa_normalized(trnl_c_binary_padding, its2_c_binary_padding)
+
+library(purrr)
+kappa_comparison <- kappa_trnl_its2
+
+kappa_comparison$Kappa <- kappa_comparison$Kappa
+kappa_added_one_trnl_its2$Kappa <- kappa_added_one_trnl_its2$Kappa
+
+names(kappa_comparison)[2] <- "Kappa_trnl_its2_raw"
+names(kappa_added_one_trnl_its2)[2] <- "Kappa_trnl_its2_added"
+
+kappa_comparison <- reduce(
+  list(
+    kappa_comparison,
+    kappa_added_one_trnl_its2
+  ),
+  function(x, y) merge(x, y, by = "Family", all = TRUE)
+)
+
+kappa_comparison$delta_trnl_its2 <- kappa_comparison$Kappa_trnl_its2_raw - kappa_comparison$Kappa_trnl_its2_added
+
+valid_families <- names(which(colSums(trnl_c_binary_padding) > 0))
+# Step 1: Filter and reshape kappa_comparison
+kappa_comparison_filtered <- kappa_comparison %>%
+  filter(Family %in% valid_families) %>%
+  mutate(Family = as.character(Family))
+
+ggplot(kappa_comparison_filtered, aes(x = Family, y = delta_trnl_its2)) +
+  geom_point(size = 2, color = "darkblue") +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "black") +
+  geom_hline(yintercept = c(-0.1, 0.1), linetype = "dotted", color = "red") +
+  scale_y_continuous(breaks = seq(-3, 3, by = 0.1)) +
+  labs(y = "delta_trnl_its2", x = "Family") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+kappa_all_delta <- (kappa_comparison_filtered$delta_trnl_its2)
+hist(kappa_all_delta, breaks = 1000, xlim = c(-0.4, 2.3), xaxt = "n", main = "", xlab = "Delta Kappa")
+axis(1, at = seq(-0.4, 2.3, by = 0.1), labels = seq(-0.4, 2.3, by = 0.1))
+
+
+library(ggplot2)
+library(patchwork)
+
+p1 <- ggplot(kappa_comparison_filtered, aes(x = delta_trnl_its2)) +
+  geom_histogram(bins = 100, fill = "gray70", color = "black") +
+  scale_x_continuous(breaks = seq(-1, 2.2, by = 0.1), limits = c(-1, 2.2)) +
+  labs(x = "delta_trnl_its2", y = "") +
+  theme_minimal()
+
+p1
+
+
+abcd_trnl_its2 <- merge(
+  kappa_comparison_filtered[, c("Family", "Kappa_trnl_its2_raw", "Kappa_trnl_its2_added", "delta_trnl_its2")],
+  kappa_abcd_trnl_its2[, c("Family", "a", "b", "c", "d")],
+  by = "Family",
+  all.x = TRUE
+)
+
+#################################################################
+#################################################################
+
+kappa_comparison_filtered_adjusted <- kappa_comparison_filtered
+
+mask_trnl_its2 <- with(
+  kappa_comparison_filtered_adjusted,
+  !is.na(delta_trnl_its2) & abs(delta_trnl_its2) > 0.1
+)
+
+kappa_comparison_filtered_adjusted$Kappa_trnl_its2_raw[mask_trnl_its2] <- NA
+kappa_comparison_filtered_adjusted$delta_trnl_its2[mask_trnl_its2] <- NA
+
+#################################################################
+#################################################################
+
+# Interpretatio results
+interpret_kappa <- function(kappa) {
+  if (is.na(kappa)) return(NA)
+  else if (kappa < 0) return("Poor")
+  else if (kappa <= 0.2) return("Slight")
+  else if (kappa <= 0.4) return("Fair")
+  else if (kappa <= 0.6) return("Moderate")
+  else if (kappa <= 0.8) return("Substantial")
+  else return("Almost perfect")
+}
+
+kappa_comparison_filtered_adjusted$interpret_trnl_its2_raw <- sapply(kappa_comparison_filtered_adjusted$Kappa_trnl_its2_raw, interpret_kappa)
+
+
+library(ggplot2)
+library(reshape2)
+
+# Prepare data
+heatmap_df <- kappa_comparison_filtered_adjusted[, c(
+  "Family", 
+  "interpret_trnl_its2_raw"
+)]
+
+colnames(heatmap_df) <- c("Family", "trnL_vs_ITS2")
+
+heatmap_long <- reshape2::melt(heatmap_df, id.vars = "Family", variable.name = "Comparison", value.name = "Interpretation")
+
+# ORDER FACTOR LEVELS FOR LEGEND (NA → worst → best)
+heatmap_long$Interpretation <- factor(
+  heatmap_long$Interpretation,
+  levels = c(
+    NA,
+    "Poor",
+    "Slight",
+    "Fair",
+    "Moderate",
+    "Substantial",
+    "Almost perfect"
+  ),
+  exclude = NULL
+)
+
+
+family_order <- with(
+  kappa_comparison_filtered_adjusted,
+  Family[order(-as.integer(is.na(Kappa_trnl_its2_raw)), Kappa_trnl_its2_raw)]
+)
+
+heatmap_long$Family <- factor(heatmap_long$Family, levels = family_order)
+
+# Plot
+kappa <- ggplot(heatmap_long, aes(x = Comparison, y = Family, fill = Interpretation)) +
+  geom_tile(color = "white", linewidth = 0.3) +
+  scale_fill_manual(
+    values = c(
+      "Poor"      = "#EAF2D6",  # neutral grey
+      "Slight"              = "#AFE5C4",  # very pale yellow
+      "Fair"               = "#08A47F",  # light yellow
+      "Moderate"          = "#046C9C",  # yellow-orange
+      "Substantial"              = "#fe9929",  # orange
+      "Almost perfect" = "#EA4C3B"   # deep orange-red
+    ),
+    na.value = "darkgrey",
+    name = "Interpretation:"
+  ) +
+  scale_x_discrete(
+    limits = c(
+      "trnL_vs_ITS2"
+    ),
+    labels = c(
+      "trnL_vs_ITS2" = expression(italic("trnL")*" vs ITS2")
+    )
+  ) +
+  labs(x = NULL, y = NULL) +
+  theme_minimal(base_family = "Helvetica", base_size = 14) +
+  theme(
+    axis.text.x = element_text(size = 14, face = "bold", angle = 0, hjust = 0.5),
+    axis.text.y = element_text(size = 12, face = "bold"),
+    legend.title = element_text(size = 14, face = "bold"),
+    legend.text = element_text(size = 12)
+  )
+
+kappa
+
+ggsave(
+  "/Users/PhD_Process/The_Last_Process/The_Last_Writing/GitHub/Soil_Sample_Analysis/kappa_trnl_its2_family_4e-04.pdf",
+  plot = kappa,
+  width = 12,
+  height = 12,
+  device = "pdf")
+
+
+kappa_trnl_its2_df <- kappa_comparison_filtered_adjusted[
+  !is.na(kappa_comparison_filtered_adjusted$interpret_trnl_its2_raw),
+  c("Family", "Kappa_trnl_its2_raw", "interpret_trnl_its2_raw")
+]
+
+print(paste("trnL and ITS2 median kappa:", median(kappa_trnl_its2_df$Kappa_trnl_its2_raw, na.rm = TRUE)))
+
+# write.csv(
+#   data.frame(
+#     Family = kappa_comparison_filtered_adjusted$Family,
+#     Interpretation = kappa_comparison_filtered_adjusted$interpret_trnl_its2_raw
+#   ),
+#   file = "/Users/PhD_Process/The_Last_Process/The_Last_Writing/GitHub/Soil_Sample_Analysis/kappa_family_4e-04_interpretation.csv",
+#   row.names = FALSE
+# )
+
+```
+
+## Taxonomic sunburst
+
+The source includes this plotting block with its original fence syntax. Running it requires the kappa interpretation and taxonomy CSVs listed above.
+
+
+```{{R}}
+library(circlize)
+
+family_kappa <- read.csv("/Users/PhD_Process/The_Last_Process/The_Last_Writing/GitHub/Soil_Sample_Analysis/kappa_family_4e-04_interpretation.csv", stringsAsFactors = FALSE)
+genus_kappa  <- read.csv("/Users/PhD_Process/The_Last_Process/The_Last_Writing/GitHub/Soil_Sample_Analysis/kappa_family_4e-04_interpretation.csv",  stringsAsFactors = FALSE)
+taxonomy     <- read.csv("/Users/PhD_Process/trnl_its2_DB_Paper/DBs/Obitools_trnl_CH_Final_April_2025.csv", stringsAsFactors = FALSE)
+
+taxonomy_fg <- unique(taxonomy[, c("Family", "Genus")])
+
+family_kappa <- family_kappa[, c("Family", "Interpretation")]
+colnames(family_kappa) <- c("Family", "Family_Interpretation")
+
+genus_kappa <- genus_kappa[, c("Family", "Interpretation")]
+colnames(genus_kappa) <- c("Genus", "Genus_Interpretation")
+
+genus_kappa <- merge(genus_kappa, taxonomy_fg, by = "Genus", all.x = TRUE)
+
+genus_kappa <- genus_kappa[
+  genus_kappa$Genus_Interpretation != "NA" &
+    !is.na(genus_kappa$Genus_Interpretation),
+  ,
+  drop = FALSE
+]
+
+
+final_kappa_table <- merge(
+  family_kappa,
+  genus_kappa[, c("Family", "Genus", "Genus_Interpretation")],
+  by = "Family",
+  all.y = TRUE
+)
+
+interpretation_levels <- c(
+  "Poor",
+  "Slight",
+  "Fair",
+  "Moderate",
+  "Substantial",
+  "Almost perfect",
+  "NA"
+)
+
+interpretation_rank <- setNames(seq_along(interpretation_levels), interpretation_levels)
+
+interpretation_colors <- c(
+  "Poor"      = "#EAF2D6",
+  "Slight"              = "#AFE5C4",
+  "Fair"               = "#08A47F",
+  "Moderate"          = "#046C9C",
+  "Substantial"              = "#fe9929",
+  "Almost perfect" = "#EA4C3B",
+  "NA"                = "grey85"
+)
+
+color_picker <- function(x) {
+  if (is.na(x) || !x %in% names(interpretation_colors)) "grey85"
+  else interpretation_colors[[x]]
+}
+
+family_order_df <- data.frame(
+  Family = family_kappa$Family,
+  Rank = interpretation_rank[as.character(family_kappa$Family_Interpretation)],
+  stringsAsFactors = FALSE
+)
+
+family_order_df$Rank[is.na(family_order_df$Rank)] <- interpretation_rank[["NA"]]
+
+family_levels <- family_order_df$Family[order(family_order_df$Rank, family_order_df$Family)]
+family_levels <- family_levels[family_levels %in% unique(final_kappa_table$Family)]
+
+genus_df <- final_kappa_table
+genus_df$Family <- factor(genus_df$Family, levels = family_levels)
+genus_df <- genus_df[order(genus_df$Family, genus_df$Genus), , drop = FALSE]
+
+family_sizes <- sapply(family_levels, function(fam) sum(genus_df$Family == fam))
+family_sizes[family_sizes < 1] <- 1
+
+pdf(
+  "/Users/PhD_Process/The_Last_Process/The_Last_Writing/GitHub/Soil_Sample_Analysis/trnl_its2_family_genus_together_4e-04_sunburst_nonNAgenus_ordered_by_family_kappa.pdf",
+  width = 12,
+  height = 14
+)
+
+circos.clear()
+circos.par(
+  start.degree = 90,
+  gap.after = rep(0.03, length(family_levels)),
+  cell.padding = c(0.002, 0, 0.002, 0)
+)
+
+circos.initialize(
+  factors = family_levels,
+  xlim = cbind(rep(0, length(family_levels)), family_sizes)
+)
+
+## OUTER RING — GENUS
+circos.trackPlotRegion(
+  ylim = c(0, 1),
+  track.height = 0.4,
+  bg.border = NA,
+  panel.fun = function(x, y) {
+    fam <- get.cell.meta.data("sector.index")
+    fam_genera <- genus_df[genus_df$Family == fam, , drop = FALSE]
+    
+    for (i in seq_len(nrow(fam_genera))) {
+      circos.rect(
+        i - 1, 0,
+        i, 1,
+        col = color_picker(fam_genera$Genus_Interpretation[i]),
+        border = "white"
+      )
+      circos.text(
+        i - 0.5, 0.5,
+        labels = parse(text = paste0("italic('", fam_genera$Genus[i], "')")),
+        cex = 1.3,
+        facing = "clockwise",
+        niceFacing = TRUE
+      )
+    }
+  }
+)
+
+## INNER RING — FAMILY
+circos.trackPlotRegion(
+  ylim = c(0, 1),
+  track.height = 0.3,
+  bg.border = NA,
+  panel.fun = function(x, y) {
+    fam <- get.cell.meta.data("sector.index")
+    fam_val <- family_kappa$Family_Interpretation[match(fam, family_kappa$Family)]
+    
+    circos.rect(
+      0, 0,
+      get.cell.meta.data("xlim")[2], 1,
+      col = color_picker(fam_val),
+      border = "white"
+    )
+    
+    circos.text(
+      get.cell.meta.data("xcenter"), 0.5,
+      fam,
+      cex = 1.1,
+      facing = "clockwise",
+      niceFacing = TRUE
+    )
+  }
+)
+
+par(xpd = NA)
+legend(
+  "bottom",
+  legend = names(interpretation_colors),
+  fill = unname(interpretation_colors),
+  bty = "n",
+  horiz = FALSE,
+  ncol = 4,
+  cex = 1.7,
+  inset = c(0, -0.01)
+)
+
+
+circos.clear()
+dev.off()
+
+```
+
+
+# Geographic distance decay
+
+Compare how Bray–Curtis and Jaccard similarities change with geographic distance for trnL, ITS2, and the combined profile.
+
+```{R}
+
+#Common samples
+
+library(adespatial)
+library(vegan)
+library(geosphere)
+library(ggplot2)
+
+input_list <- list(
+  trnl_c_RA = trnl_c_RA,
+  its2_c_RA = its2_c_RA,
+  trnl_its2_c_RA = trnl_its2_c_RA
+)
+
+distance_metrics_list <- list()
+distance_vs_km_list <- list()
+
+for (input_name in names(input_list)) {
+  current_input <- input_list[[input_name]]
+  
+  # Bray-Curtis dissimilarity matrix
+  bc_matrix_unique <- as.matrix(vegdist(current_input, method = "bray"))
+  
+  # Jaccard
+  # Use binary = TRUE to ensure Jaccard is calculated on presence/absence
+  jaccard_dissimilarity <- as.matrix(vegdist(current_input, method = "jaccard", binary = TRUE))
+  
+  # Baselga Jaccard replacement
+  beta_comp_unique <- beta.div.comp(current_input, coef = "BJ", quant = FALSE)
+  replacement_matrix_unique <- as.matrix(beta_comp_unique$repl)
+  
+  diag(bc_matrix_unique) <- NA
+  diag(jaccard_dissimilarity) <- NA
+  diag(replacement_matrix_unique) <- NA
+  
+  # Coordinates extraction
+  sample_names_unique <- rownames(current_input)
+  latitudes_unique  <- soil_info[sample_names_unique, "Latitude"]
+  longitudes_unique <- soil_info[sample_names_unique, "Longitude"]
+  coords_unique <- cbind(longitudes_unique, latitudes_unique)
+  
+  distance_matrix_m_unique <- distm(coords_unique, fun = distHaversine)
+  distance_matrix_km_unique <- distance_matrix_m_unique / 1000
+  distance_matrix_km_unique <- (distance_matrix_km_unique)
+  rownames(distance_matrix_km_unique) <- sample_names_unique
+  colnames(distance_matrix_km_unique) <- sample_names_unique
+  diag(distance_matrix_km_unique) <- NA
+  
+  n_unique <- nrow(distance_matrix_km_unique)
+  pairs_unique <- which(upper.tri(distance_matrix_km_unique), arr.ind = TRUE)
+  
+  distance_vs_km_unique <- data.frame(
+    Sample1 = rownames(distance_matrix_km_unique)[pairs_unique[, 1]],
+    Sample2 = colnames(distance_matrix_km_unique)[pairs_unique[, 2]],
+    Distance_km = distance_matrix_km_unique[pairs_unique],
+    BrayCurtis = bc_matrix_unique[pairs_unique],
+    Jaccard = jaccard_dissimilarity[pairs_unique],
+    Replacement = replacement_matrix_unique[pairs_unique]
+  )
+  
+  distance_metrics_list[[input_name]] <- list(
+    bc_matrix = bc_matrix_unique,
+    jaccard_matrix = jaccard_dissimilarity,
+    replacement_matrix = replacement_matrix_unique,
+    distance_matrix_km = distance_matrix_km_unique
+  )
+  distance_vs_km_list[[input_name]] <- distance_vs_km_unique
+}
+
+trnl_dist_vs_km <- distance_vs_km_list$trnl_c_RA
+its2_dist_vs_km <- distance_vs_km_list$its2_c_RA
+trnl_its2_dist_vs_km <- distance_vs_km_list$trnl_its2_c_RA
+
+
+
+#############################################
+#############################################
+library(ggplot2)
+library(patchwork)
+
+# Fit exponential decay with asymptote
+all_dfs <- list(
+  trnl = trnl_dist_vs_km,
+  its2 = its2_dist_vs_km,
+  trnl_its2 = trnl_its2_dist_vs_km
+)
+
+
+use_similarity <- TRUE
+
+r_vals <- setNames(numeric(length(all_dfs)), names(all_dfs))
+plot_list <- list()
+
+Distances <- c("BrayCurtis", "Jaccard")
+
+label_map <- c(
+  trnl = expression(italic(trnL)),
+  its2 = "ITS2",
+  trnl_its2 = expression(italic(trnL)~"and ITS2")
+)
+
+r_values_all <- list()
+# Fit exponential decay with asymptote
+all_dfs <- list(
+  trnl = trnl_dist_vs_km,
+  its2 = its2_dist_vs_km,
+  trnl_its2 = trnl_its2_dist_vs_km
+)
+
+use_similarity <- TRUE
+
+r_vals <- setNames(numeric(length(all_dfs)), names(all_dfs))
+plot_list <- list()
+
+Distances <- c("BrayCurtis", "Jaccard")
+
+all_plots <- lapply(Distances, function(Distance) {
+  
+  plot_list <- list()
+  r_vals <- numeric()
+  first_nm <- names(all_dfs)[1]
+  
+  for (nm in names(all_dfs)) {
+    
+    df <- all_dfs[[nm]]
+    df <- df[!is.na(df[[Distance]]) & !is.na(df$Distance_km), ]
+    
+    df$Similarity <- 1 - df[[Distance]]
+
+    low_dist_threshold <- quantile(df$Distance_km, (1-0.99))
+    near_zero_mean     <- mean(df$Similarity[df$Distance_km < low_dist_threshold], na.rm = TRUE)
+    asymptote_estimate <- mean(df$Similarity[df$Distance_km > quantile(df$Distance_km, 0.99)], na.rm = TRUE)
+    a_start            <- near_zero_mean - asymptote_estimate
+    r_val <- NA # weird
+    
+    tryCatch({
+      nls_fit <- nls(
+        Similarity ~ a * exp(-r * Distance_km) + c,
+        data = df,
+        start = list(a = a_start, r = (1-0.999), c = asymptote_estimate),
+        control = nls.control(maxiter = 100, warnOnly = TRUE)
+      )
+      r_val <- coef(nls_fit)["r"]
+      df$fit <- predict(nls_fit)
+    }, error = function(e) {
+      r_val <- NA
+      df$fit <- NA
+    })
+    
+    r_vals[nm] <- r_val
+    
+    plot_list[[nm]] <- ggplot(df, aes(x = Distance_km, y = Similarity)) +
+      geom_point(size = 1, alpha = 0.7) +
+      geom_line(aes(y = fit), color = "red", linewidth = 1) +
+      labs(
+        title = switch(
+          nm,
+          trnl = expression(italic("trnL")),
+          its2 = "ITS2",
+          trnl_its2 = expression(paste(italic("trnL"), " and ITS2"))
+        ),
+        x = NULL,
+        y = if (nm == first_nm) paste0("Similarity (1 - ", Distance, ")") else NULL
+      ) +
+      annotate(
+        "text",
+        x = max(df$Distance_km, na.rm = TRUE) * 0.7,
+        y = 1.1,
+        label = paste0("r = ", ifelse(is.na(r_val), "NA", signif(r_val, 3))),
+        size = 4,
+        color = "red",
+        hjust = 1
+      ) +
+      theme_classic() +
+      theme(
+        plot.title   = element_text(hjust = 0.5),
+        axis.text.y  = if (nm == first_nm) element_text() else element_blank(),
+        axis.ticks.y = if (nm == first_nm) element_line() else element_blank()
+      )
+  }
+  
+  r_values_all[[Distance]] <<- r_vals
+  
+  wrap_plots(plot_list, nrow = 1) +
+    plot_annotation(
+      title = NULL,
+      caption = "Distance (km)"
+    ) &
+    theme(
+      plot.caption = element_text(hjust = 0.5),
+      axis.title.x = element_blank()
+    )
+})
+
+
+bray_plot    <- all_plots[[1]]
+jaccard_plot <- all_plots[[2]]
+
+bray_plot
+jaccard_plot
+
+
+ggsave(
+  "/Users/PhD_Process/The_Last_Process/The_Last_Writing/GitHub/Soil_Sample_Analysis/ITS_trnl_only_expo_decay_family_4e-04_bray.pdf",
+  plot = bray_plot,
+  width = 16,
+  height = 8,
+  device = "pdf"
+)
+
+ggsave(
+  "/Users/PhD_Process/The_Last_Process/The_Last_Writing/GitHub/Soil_Sample_Analysis/ITS_trnl_only_expo_decay_family_4e-04_jaccard.pdf",
+  plot = jaccard_plot,
+  width = 16,
+  height = 8,
+  device = "pdf"
+)
+
+cat("Jaccard Median (trnL vs ITS2):", median(jaccard_trnl_its2$jaccard, na.rm = TRUE), "\n")
+
+# agreement between trnl-ITS2
+cat("trnL vs ITS2: ", sum(agreement_trnl_its2$Qvalue < 0.05, na.rm = TRUE), " out of ", nrow(agreement_trnl_its2), " (", round(sum(agreement_trnl_its2$Qvalue < 0.05, na.rm = TRUE) * 100 / nrow(agreement_trnl_its2), 2), "%) significant (p < 0.05)\n", sep = "")
+
+cat("JSD Median (trnL vs ITS2):", median(jsd_trnl_its2_df$jsd_trnl_its2, na.rm = TRUE), "\n")
+
+cat("Kappa Median (trnL vs ITS2):",median(kappa_comparison_filtered_adjusted$Kappa_trnl_its2_raw, na.rm = TRUE), "\n")
+
+for (Distance in names(r_values_all)) {
+  r_vec <- r_values_all[[Distance]]
+  print(paste0("Distance decay r (", Distance, "):"))
+  print(paste("  trnL =", signif(r_vec["trnl"], 3)))
+  print(paste("  ITS2 =", signif(r_vec["its2"], 3)))
+  print(paste("  trnL and ITS2 =", signif(r_vec["trnl_its2"], 3)))
+  
+}
+
+```
